@@ -1,0 +1,8 @@
+{
+  "name": "Interview Copilot AI",
+  "description": "A real-time interview assistant that captures system audio, transcribes conversation, and provides STAR-formatted answers based on your resume and job description.",
+  "requestFramePermissions": [
+    "microphone",
+    "display-capture"
+  ]
+}

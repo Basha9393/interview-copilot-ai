@@ -1,0 +1,1255 @@
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { 
+  Mic, 
+  Settings, 
+  FileText, 
+  Briefcase, 
+  Zap, 
+  MessageSquare, 
+  History, 
+  Trash2,
+  AlertCircle,
+  Play,
+  Square,
+  Monitor,
+  User,
+  Sparkles,
+  RefreshCw,
+  Bot,
+  X,
+  Volume2,
+  Cpu,
+  Key,
+  Target,
+  Layers,
+  Globe,
+  Upload,
+  Loader2,
+  PieChart,
+  DollarSign,
+  BarChart3,
+  Send,
+  Keyboard,
+  RotateCcw
+} from 'lucide-react';
+import { GoogleGenAI, LiveServerMessage, Modality, GenerateContentResponse } from '@google/genai';
+import { encodeWAV, transcribeAudioOpenAI, generateChatCompletionOpenAI } from './openai';
+import { CopilotContext, SessionUsage, UsageStats, UsageLogEntry } from './types';
+import { extractTextFromFile } from './fileParser';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+
+interface ChatMessage {
+  id: string;
+  role: 'interviewer' | 'copilot';
+  text: string;
+  timestamp: number;
+  isGenerating?: boolean;
+}
+
+const TARGET_SAMPLE_RATE = 16000;
+
+// Pricing Constants (Estimated)
+const COSTS = {
+  GEMINI_INPUT_PER_1M: 0.075,
+  GEMINI_OUTPUT_PER_1M: 0.30,
+  GPT4O_INPUT_PER_1M: 2.50,
+  GPT4O_OUTPUT_PER_1M: 10.00,
+  WHISPER_PER_MIN: 0.006
+};
+
+function containsNonLatin(text: string): boolean {
+  // Expanded to include Cyrillic, Hebrew, Arabic, Thai, in addition to CJK and Indian scripts
+  return /[\u0400-\u04FF\u0590-\u05FF\u0600-\u06FF\u0900-\u0DFF\u0E00-\u0E7F\u3000-\u9FFF\uAC00-\uD7AF]/.test(text);
+}
+
+function encode(bytes: Uint8Array) {
+  let binary = '';
+  const len = bytes.byteLength;
+  for (let i = 0; i < len; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+// Helper to check if transcript is just the user reading the previous answer
+function isSelfReflection(transcript: string, lastAnswer: string): boolean {
+  if (!lastAnswer || !transcript) return false;
+  
+  const cleanTranscript = transcript.toLowerCase().replace(/[^\w\s]/g, '').trim();
+  const cleanAnswer = lastAnswer.toLowerCase().replace(/[^\w\s]/g, '').trim();
+
+  // If transcript is very short, don't filter (e.g. "Okay", "Yes")
+  if (cleanTranscript.split(/\s+/).length < 4) return false;
+
+  // Check for significant overlap
+  if (cleanAnswer.includes(cleanTranscript)) return true;
+
+  const tWords = cleanTranscript.split(/\s+/);
+  const aWords = new Set(cleanAnswer.split(/\s+/));
+  
+  let matchCount = 0;
+  for (const w of tWords) {
+    if (aWords.has(w)) matchCount++;
+  }
+
+  return (matchCount / tWords.length) > 0.7;
+}
+
+const resampleTo16k = (audioData: Float32Array, origSampleRate: number): Int16Array => {
+  if (origSampleRate === TARGET_SAMPLE_RATE) {
+    const res = new Int16Array(audioData.length);
+    for (let i = 0; i < audioData.length; i++) {
+       const s = Math.max(-1, Math.min(1, audioData[i]));
+       res[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+    }
+    return res;
+  }
+
+  const ratio = origSampleRate / TARGET_SAMPLE_RATE;
+  const newLength = Math.round(audioData.length / ratio);
+  const res = new Int16Array(newLength);
+  
+  for (let i = 0; i < newLength; i++) {
+    const origIndex = i * ratio;
+    const index1 = Math.floor(origIndex);
+    const index2 = Math.min(index1 + 1, audioData.length - 1);
+    const t = origIndex - index1;
+    
+    const val = audioData[index1] * (1 - t) + audioData[index2] * t;
+    const s = Math.max(-1, Math.min(1, val));
+    res[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+  }
+  return res;
+};
+
+// Reusable File Upload Component
+const FileUploadButton: React.FC<{ 
+  onTextExtracted: (text: string) => void;
+  onError: (msg: string) => void;
+}> = ({ onTextExtracted, onError }) => {
+  const [isParsing, setIsParsing] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    setIsParsing(true);
+    try {
+      const text = await extractTextFromFile(file);
+      onTextExtracted(text);
+    } catch (err: any) {
+      console.error(err);
+      onError(err.message || 'Failed to parse file');
+    } finally {
+      setIsParsing(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  return (
+    <>
+      <input 
+        type="file" 
+        ref={fileInputRef}
+        className="hidden" 
+        accept=".pdf,.docx,.txt"
+        onChange={handleFileChange}
+      />
+      <button 
+        onClick={() => fileInputRef.current?.click()}
+        disabled={isParsing}
+        className="flex items-center gap-2 px-3 py-1.5 bg-[#222] hover:bg-[#2a2a2a] border border-[#333] rounded-lg text-xs font-medium text-slate-300 transition-all disabled:opacity-50"
+      >
+        {isParsing ? <Loader2 size={12} className="animate-spin" /> : <Upload size={12} />}
+        {isParsing ? 'Parsing...' : 'Upload File'}
+      </button>
+    </>
+  );
+};
+
+const App: React.FC = () => {
+  const [isCapturing, setIsCapturing] = useState(false);
+  const [activeTab, setActiveTab] = useState<'setup' | 'copilot' | 'history' | 'usage'>('copilot');
+  const [manualInput, setManualInput] = useState('');
+  
+  // Updated Context State
+  const [context, setContext] = useState<CopilotContext>({ 
+    resume: '', 
+    jobDescription: '',
+    domain: '',
+    role: '',
+    responseLength: 30, // Default 30% (Concise-ish)
+    additionalContext: ''
+  });
+
+  const [chatHistory, setChatHistory] = useState<ChatMessage[]>([]);
+  const [interimTranscript, setInterimTranscript] = useState<string>('');
+  const [error, setError] = useState<string | null>(null);
+  const [warning, setWarning] = useState<string | null>(null);
+
+  // Settings
+  const [micEnabled, setMicEnabled] = useState(false);
+  const [systemEnabled, setSystemEnabled] = useState(true);
+  
+  const [micSensitivity, setMicSensitivity] = useState(1.5);
+  const [provider, setProvider] = useState<'gemini' | 'openai'>('gemini');
+  const [isProcessingOpenAI, setIsProcessingOpenAI] = useState(false);
+
+  // Usage Stats
+  const [sessionUsage, setSessionUsage] = useState<SessionUsage>({
+    gemini: { inputTokens: 0, outputTokens: 0, audioSeconds: 0, totalCost: 0, requestCount: 0 },
+    openai: { inputTokens: 0, outputTokens: 0, audioSeconds: 0, totalCost: 0, requestCount: 0 },
+    logs: []
+  });
+
+  const [openAIKey, setOpenAIKey] = useState<string>(() => {
+    try {
+        return process.env.OPENAI_API_KEY ? process.env.OPENAI_API_KEY.replace(/['"]/g, '').trim() : '';
+    } catch {
+        return '';
+    }
+  });
+
+  const audioContextRef = useRef<AudioContext | null>(null);
+  const inputGainRef = useRef<GainNode | null>(null);
+  const micStreamRef = useRef<MediaStream | null>(null);
+  const sysStreamRef = useRef<MediaStream | null>(null);
+  const sessionRef = useRef<any>(null);
+  const transcriptionBufferRef = useRef<string>('');
+  
+  // OpenAI Audio Accumulator
+  const openAIAudioBufferRef = useRef<Float32Array[]>([]);
+  const openAISampleCountRef = useRef<number>(0);
+  const hasSpeechRef = useRef<boolean>(false);
+  
+  // Web Speech API Ref (for OpenAI visual transcript)
+  const recognitionRef = useRef<any>(null);
+  
+  const chatHistoryRef = useRef<ChatMessage[]>([]);
+  const lastCopilotResponseRef = useRef<string>('');
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const silenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const visualizerCanvasRef = useRef<HTMLCanvasElement>(null);
+  const isCapturingRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    chatHistoryRef.current = chatHistory;
+  }, [chatHistory]);
+
+  useEffect(() => {
+    if (scrollRef.current) {
+      const behavior = interimTranscript ? 'auto' : 'smooth';
+      scrollRef.current.scrollTo({ top: scrollRef.current.scrollHeight, behavior });
+    }
+  }, [chatHistory, interimTranscript]);
+
+  useEffect(() => {
+    if (inputGainRef.current) {
+      inputGainRef.current.gain.setTargetAtTime(micSensitivity, audioContextRef.current?.currentTime || 0, 0.1);
+    }
+  }, [micSensitivity]);
+
+  // Dynamic Mute/Unmute for Microphone
+  useEffect(() => {
+    if (micStreamRef.current) {
+      micStreamRef.current.getAudioTracks().forEach(track => {
+        track.enabled = micEnabled;
+      });
+    }
+  }, [micEnabled]);
+
+  // Dynamic Mute/Unmute for System Audio
+  useEffect(() => {
+    if (sysStreamRef.current) {
+      sysStreamRef.current.getAudioTracks().forEach(track => {
+        track.enabled = systemEnabled;
+      });
+    }
+  }, [systemEnabled]);
+
+  // Use functional updates to ensure we always add to the latest state
+  const addUsage = useCallback((type: 'gemini' | 'openai', delta: Partial<UsageStats>, logDetail?: { model: string, type: string, detailStr: string }) => {
+    setSessionUsage(prev => {
+      const current = prev[type];
+      const next = { 
+          ...current, 
+          inputTokens: current.inputTokens + (delta.inputTokens || 0),
+          outputTokens: current.outputTokens + (delta.outputTokens || 0),
+          audioSeconds: current.audioSeconds + (delta.audioSeconds || 0),
+          requestCount: current.requestCount + (delta.requestCount || 0)
+      };
+      
+      // Recalculate totalCost for this provider
+      let cost = 0;
+      let eventCost = 0;
+      
+      if (type === 'gemini') {
+         // Calculate total
+         cost += (next.inputTokens / 1_000_000) * COSTS.GEMINI_INPUT_PER_1M;
+         cost += (next.outputTokens / 1_000_000) * COSTS.GEMINI_OUTPUT_PER_1M;
+         // Calculate delta cost for log
+         eventCost += ((delta.inputTokens || 0) / 1_000_000) * COSTS.GEMINI_INPUT_PER_1M;
+         eventCost += ((delta.outputTokens || 0) / 1_000_000) * COSTS.GEMINI_OUTPUT_PER_1M;
+      } else {
+         cost += (next.inputTokens / 1_000_000) * COSTS.GPT4O_INPUT_PER_1M;
+         cost += (next.outputTokens / 1_000_000) * COSTS.GPT4O_OUTPUT_PER_1M;
+         cost += (next.audioSeconds / 60) * COSTS.WHISPER_PER_MIN;
+         
+         eventCost += ((delta.inputTokens || 0) / 1_000_000) * COSTS.GPT4O_INPUT_PER_1M;
+         eventCost += ((delta.outputTokens || 0) / 1_000_000) * COSTS.GPT4O_OUTPUT_PER_1M;
+         eventCost += ((delta.audioSeconds || 0) / 60) * COSTS.WHISPER_PER_MIN;
+      }
+      next.totalCost = cost;
+      
+      const newLogs = [...prev.logs];
+      if (logDetail) {
+        newLogs.unshift({
+          id: Date.now().toString() + Math.random(),
+          timestamp: Date.now(),
+          provider: type,
+          type: logDetail.type,
+          model: logDetail.model,
+          details: logDetail.detailStr,
+          cost: eventCost
+        });
+      }
+
+      return { ...prev, [type]: next, logs: newLogs };
+    });
+  }, []);
+
+  const stopCapturing = useCallback(() => {
+    isCapturingRef.current = false;
+    setIsCapturing(false);
+    setIsProcessingOpenAI(false);
+    
+    if (silenceTimerRef.current) {
+      clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = null;
+    }
+
+    [micStreamRef, sysStreamRef].forEach(ref => {
+      if (ref.current) {
+        ref.current.getTracks().forEach(t => t.stop());
+        ref.current = null;
+      }
+    });
+    if (sessionRef.current) {
+      try { sessionRef.current.close(); } catch (e) {}
+      sessionRef.current = null;
+    }
+    if (audioContextRef.current) {
+      try { audioContextRef.current.close(); } catch (e) {}
+      audioContextRef.current = null;
+    }
+    
+    if (recognitionRef.current) {
+      recognitionRef.current.onend = null;
+      recognitionRef.current.stop();
+      recognitionRef.current = null;
+    }
+
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    
+    openAIAudioBufferRef.current = [];
+    openAISampleCountRef.current = 0;
+    hasSpeechRef.current = false;
+    lastCopilotResponseRef.current = '';
+    
+    setInterimTranscript('');
+    inputGainRef.current = null;
+  }, []);
+
+  const generateAnswer = useCallback(async (inputText: string, targetProvider: 'gemini' | 'openai') => {
+    if (!inputText || inputText.trim().length < 2) return;
+    
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const copilotMsgId = Date.now().toString();
+    
+    setChatHistory(prev => {
+      const newHistory = [...prev];
+      for (let i = newHistory.length - 1; i >= 0; i--) {
+        if (newHistory[i].isGenerating) {
+           if (newHistory[i].text.trim().length === 0) {
+             newHistory.splice(i, 1);
+           } else {
+             newHistory[i] = {
+               ...newHistory[i],
+               isGenerating: false,
+               text: newHistory[i].text.trim() + "..."
+             };
+           }
+        }
+      }
+      newHistory.push({
+        id: copilotMsgId,
+        role: 'copilot',
+        text: '',
+        timestamp: Date.now(),
+        isGenerating: true
+      });
+      return newHistory;
+    });
+
+    const hasResume = context.resume.trim().length > 0;
+    const hasJD = context.jobDescription.trim().length > 0;
+
+    const conversationHistory = chatHistoryRef.current
+      .slice(-10) 
+      .filter(msg => !msg.isGenerating && msg.text.trim())
+      .map(msg => `${msg.role === 'interviewer' ? 'INTERVIEWER' : 'CANDIDATE'}: "${msg.text}"`)
+      .join('\n');
+
+    // Dynamic Length Instruction
+    let lengthInstruction = "Keep it concise (approx 2 sentences).";
+    if (context.responseLength > 30) lengthInstruction = "Provide a moderate length answer (3-5 sentences).";
+    if (context.responseLength > 60) lengthInstruction = "Provide a detailed answer with examples (1-2 paragraphs).";
+    if (context.responseLength > 85) lengthInstruction = "Provide a comprehensive, in-depth explanation covering all aspects.";
+
+    const systemPrompt = `
+      You are an expert interview coach acting as the candidate.
+      
+      --- INTERVIEW CONFIGURATION ---
+      TARGET ROLE: ${context.role || 'General Candidate'}
+      DOMAIN: ${context.domain || 'General'}
+      LENGTH GUIDELINE: ${lengthInstruction}
+      ADDITIONAL INSTRUCTIONS: ${context.additionalContext || 'None'}
+      -------------------------------
+      
+      LANGUAGE POLICY: STRICTLY ENGLISH ONLY. 
+      - The interview must be conducted entirely in English.
+      - If the input contains non-English text, ignore the non-English part or politely ask for clarification in English.
+      - DO NOT generate responses in any other language.
+
+      RESUME: ${hasResume ? context.resume.slice(0, 3000) : 'N/A'}
+      JOB DESCRIPTION: ${hasJD ? context.jobDescription.slice(0, 1500) : 'N/A'}
+      RECENT HISTORY: ${conversationHistory}
+      
+      TASK: Generate a spoken response to the interviewer.
+      
+      CRITICAL INSTRUCTION: You must DYNAMICALLY adapt your formatting style based on the user's question:
+      - If they ask for a list (e.g., "What are the pros and cons?"), use Bullet Points.
+      - If they ask for code or technical syntax, use Markdown Code Blocks with language specifiers.
+      - If they ask for a concept or story, use natural Paragraphs.
+      - If they ask a simple fact, keep it Plain Text.
+      
+      Adhere strictly to the LENGTH GUIDELINE (${context.responseLength}% verbosity).
+    `;
+    
+    const userPrompt = `INTERVIEWER SAID: "${inputText}"`;
+
+    try {
+      if (targetProvider === 'openai') {
+        const stream = await generateChatCompletionOpenAI(
+          [{ role: 'user', content: userPrompt }],
+          systemPrompt,
+          openAIKey
+        );
+
+        let fullText = '';
+        let usage: any = null;
+
+        for await (const chunk of stream) {
+          if (controller.signal.aborted) break;
+          const textChunk = chunk.choices[0]?.delta?.content || '';
+          if (textChunk) {
+            fullText += textChunk;
+            setChatHistory(prev => prev.map(msg => 
+              msg.id === copilotMsgId ? { ...msg, text: fullText } : msg
+            ));
+          }
+          if (chunk.usage) {
+             usage = chunk.usage;
+          }
+        }
+        
+        if (usage) {
+            addUsage('openai', {
+                inputTokens: usage.prompt_tokens,
+                outputTokens: usage.completion_tokens,
+                requestCount: 1
+            }, {
+                model: 'gpt-4o',
+                type: 'Completion',
+                detailStr: `${usage.prompt_tokens} in / ${usage.completion_tokens} out`
+            });
+        } else {
+             // Fallback estimation if usage not returned
+             const estInput = (systemPrompt.length + userPrompt.length) / 4;
+             const estOutput = fullText.length / 4;
+             addUsage('openai', {
+                inputTokens: estInput,
+                outputTokens: estOutput,
+                requestCount: 1
+            }, {
+                model: 'gpt-4o',
+                type: 'Completion',
+                detailStr: `~${Math.round(estInput + estOutput)} chars`
+            });
+        }
+
+        if (!controller.signal.aborted) lastCopilotResponseRef.current = fullText;
+      } else {
+        // Gemini Generation
+        const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+        const responseStream = await ai.models.generateContentStream({
+          model: 'gemini-3-flash-preview', 
+          contents: systemPrompt + "\n" + userPrompt,
+        });
+
+        let fullText = '';
+        let finalUsageMetadata: any = null;
+
+        for await (const chunk of responseStream) {
+          if (controller.signal.aborted) break;
+          const textChunk = (chunk as GenerateContentResponse).text;
+          if (textChunk) {
+            fullText += textChunk;
+            setChatHistory(prev => prev.map(msg => 
+              msg.id === copilotMsgId ? { ...msg, text: fullText } : msg
+            ));
+          }
+          if (chunk.usageMetadata) {
+            finalUsageMetadata = chunk.usageMetadata;
+          }
+        }
+        
+        if (finalUsageMetadata) {
+            addUsage('gemini', {
+                inputTokens: (finalUsageMetadata.promptTokenCount || 0),
+                outputTokens: (finalUsageMetadata.candidatesTokenCount || 0),
+                requestCount: 1
+            }, {
+                model: 'gemini-3-flash',
+                type: 'Completion',
+                detailStr: `${finalUsageMetadata.promptTokenCount} in / ${finalUsageMetadata.candidatesTokenCount} out`
+            });
+        } else {
+             // Fallback
+             const estInput = (systemPrompt.length + userPrompt.length) / 4;
+             const estOutput = fullText.length / 4;
+              addUsage('gemini', {
+                inputTokens: estInput,
+                outputTokens: estOutput,
+                requestCount: 1
+            }, {
+                model: 'gemini-3-flash',
+                type: 'Completion',
+                detailStr: `~${Math.round(estInput + estOutput)} chars`
+            });
+        }
+
+        if (!controller.signal.aborted) lastCopilotResponseRef.current = fullText;
+      }
+
+      if (!controller.signal.aborted) {
+        setChatHistory(prev => prev.map(msg => 
+          msg.id === copilotMsgId ? { ...msg, isGenerating: false } : msg
+        ));
+      }
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        console.error("Generation Error:", err);
+        setChatHistory(prev => prev.map(msg => 
+          msg.id === copilotMsgId ? {
+            ...msg,
+            text: "...",
+            isGenerating: false
+          } : msg
+        ));
+      }
+    } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+    }
+  }, [context, openAIKey, addUsage]);
+
+  const handleTurnCommit = useCallback(async () => {
+      if (provider === 'gemini') {
+          const finalText = transcriptionBufferRef.current.trim();
+          if (finalText.length > 1) {
+            transcriptionBufferRef.current = '';
+            setInterimTranscript('');
+            if (silenceTimerRef.current) { clearTimeout(silenceTimerRef.current); silenceTimerRef.current = null; }
+
+            // Strict language check for Gemini (drops non-English transcription)
+            if (containsNonLatin(finalText)) return;
+
+            if (isSelfReflection(finalText, lastCopilotResponseRef.current)) return;
+
+            setChatHistory(prev => [...prev, { 
+              id: Math.random().toString(), 
+              role: 'interviewer', 
+              text: finalText, 
+              timestamp: Date.now() 
+            }]);
+            generateAnswer(finalText, 'gemini');
+          }
+      } else {
+          if (openAISampleCountRef.current > 3200 && hasSpeechRef.current) { 
+             if (silenceTimerRef.current) { clearTimeout(silenceTimerRef.current); silenceTimerRef.current = null; }
+             
+             setIsProcessingOpenAI(true);
+             if (recognitionRef.current) recognitionRef.current.abort();
+             
+             const totalLen = openAISampleCountRef.current;
+             const audioSeconds = totalLen / 16000;
+             const fullBuffer = new Float32Array(totalLen);
+             let offset = 0;
+             for (const chunk of openAIAudioBufferRef.current) {
+                 fullBuffer.set(chunk, offset);
+                 offset += chunk.length;
+             }
+             
+             openAIAudioBufferRef.current = [];
+             openAISampleCountRef.current = 0;
+             hasSpeechRef.current = false;
+             
+             // Update Audio Usage Cost
+             addUsage('openai', { audioSeconds: audioSeconds }, {
+                 model: 'whisper-1',
+                 type: 'Transcription',
+                 detailStr: `${audioSeconds.toFixed(1)}s audio`
+             });
+
+             const wavBlob = encodeWAV(fullBuffer, 16000); 
+             
+             try {
+                 let text = await transcribeAudioOpenAI(wavBlob, openAIKey);
+                 text = text.replace(/^Interviewer:\s*/i, '').replace(/^Candidate:\s*/i, '').trim();
+                 setIsProcessingOpenAI(false);
+                 setInterimTranscript(''); 
+                 
+                 if (text.length > 1 && !containsNonLatin(text)) {
+                      const lower = text.toLowerCase();
+                      const fillerWords = ['thank', 'you', 'thanks', 'okay', 'ok', 'right', 'all', 'bye', 'goodbye', 'now', 'so'];
+                      const words = lower.replace(/[^\w\s]/g, '').split(/\s+/);
+                      const fillerCount = words.filter(w => fillerWords.includes(w)).length;
+                      const ratio = fillerCount / words.length;
+
+                      if (ratio > 0.6 && text.length < 60) return;
+                      if (text.length < 25 && ['thank you', 'thanks', 'okay', 'ok'].some(k => lower.includes(k))) return;
+                      if (lower.includes('www.') || lower.includes('.com') || lower.includes('subs by')) return;
+                      if (isSelfReflection(text, lastCopilotResponseRef.current)) return;
+
+                      setChatHistory(prev => [...prev, { 
+                          id: Math.random().toString(), 
+                          role: 'interviewer', 
+                          text: text, 
+                          timestamp: Date.now() 
+                      }]);
+                      generateAnswer(text, 'openai');
+                 }
+             } catch (e: any) {
+                 console.error("OpenAI Transcribe Error", e);
+                 setIsProcessingOpenAI(false);
+                 setInterimTranscript('');
+                 setError("Transcription Failed: " + e.message);
+                 if (e.message.includes("Incorrect API key") || e.message.includes("401")) {
+                    stopCapturing();
+                    setActiveTab('setup');
+                 }
+             }
+          } else {
+             openAIAudioBufferRef.current = [];
+             openAISampleCountRef.current = 0;
+             hasSpeechRef.current = false;
+          }
+      }
+  }, [generateAnswer, provider, openAIKey, stopCapturing, addUsage]);
+
+  // CRITICAL: Use a ref to hold the latest handleTurnCommit function.
+  // This ensures that asynchronous callbacks from the audio/AI session (which are defined once at start)
+  // can always call the most up-to-date version of handleTurnCommit (which closes over the latest context/settings).
+  const handleTurnCommitRef = useRef(handleTurnCommit);
+  useEffect(() => { handleTurnCommitRef.current = handleTurnCommit; }, [handleTurnCommit]);
+
+  const handleManualSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (manualInput.trim()) {
+      const text = manualInput.trim();
+      setManualInput('');
+      setChatHistory(prev => [...prev, { 
+        id: Math.random().toString(), 
+        role: 'interviewer', 
+        text: text, 
+        timestamp: Date.now() 
+      }]);
+      generateAnswer(text, provider);
+    }
+  };
+
+  const handleRegenerate = useCallback(() => {
+    if (chatHistory.some(m => m.isGenerating)) return;
+    const lastInterviewerMsg = [...chatHistory].reverse().find(m => m.role === 'interviewer');
+    if (lastInterviewerMsg) {
+      generateAnswer(lastInterviewerMsg.text, provider);
+    }
+  }, [chatHistory, generateAnswer, provider]);
+
+  const handleStopGeneration = useCallback(() => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    setChatHistory(prev => prev.map(msg => 
+      msg.isGenerating ? { ...msg, isGenerating: false } : msg
+    ));
+  }, []);
+
+  const startCapturing = async () => {
+    // Check OpenAI Key Validity
+    if (provider === 'openai') {
+      if (!openAIKey || openAIKey.length < 5) {
+        setError("OpenAI Key missing. Please add it in Settings.");
+        setActiveTab('setup');
+        return;
+      }
+    }
+
+    try {
+      setError(null);
+      setWarning(null);
+      
+      const ctx = new (window.AudioContext || (window as any).webkitAudioContext)({ latencyHint: 'interactive', sampleRate: 16000 });
+      await ctx.resume(); 
+      audioContextRef.current = ctx;
+
+      let micStream: MediaStream | null = null;
+      let sysStream: MediaStream | null = null;
+
+      if (micEnabled) {
+        try { micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1, sampleRate: 16000 } }); micStreamRef.current = micStream; } catch (e) { console.warn("Mic failed", e); }
+      }
+
+      if (systemEnabled) {
+        try { sysStream = await (navigator.mediaDevices as any).getDisplayMedia({ video: { width: 1, height: 1, displaySurface: 'monitor' }, audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, selfBrowserSurface: 'exclude' }); sysStreamRef.current = sysStream; } catch (e: any) { 
+          console.warn("Sys audio failed", e);
+          if (micStream) { setWarning("System audio blocked/cancelled. Using Mic only."); setSystemEnabled(false); setTimeout(() => setWarning(null), 5000); }
+        }
+      }
+
+      if (!micStream && !sysStream) throw new Error("No audio sources. Please check permissions.");
+
+      const inputGain = ctx.createGain();
+      inputGain.gain.value = micSensitivity; 
+      inputGainRef.current = inputGain;
+
+      if (micStream) ctx.createMediaStreamSource(micStream).connect(inputGain);
+      if (sysStream) ctx.createMediaStreamSource(sysStream).connect(inputGain);
+
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0.5;
+      inputGain.connect(analyser);
+
+      const silentNode = ctx.createGain();
+      silentNode.gain.value = 0;
+      const processor = ctx.createScriptProcessor(512, 1, 1);
+      analyser.connect(processor);
+      processor.connect(silentNode);
+      silentNode.connect(ctx.destination);
+
+      isCapturingRef.current = true;
+      setIsCapturing(true); 
+      setActiveTab('copilot');
+
+      const updateLevel = () => {
+        if (!isCapturingRef.current) return;
+        const dataArray = new Uint8Array(analyser.frequencyBinCount);
+        analyser.getByteFrequencyData(dataArray);
+
+        if (visualizerCanvasRef.current) {
+          const canvas = visualizerCanvasRef.current;
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            const width = canvas.width;
+            const height = canvas.height;
+            ctx.clearRect(0, 0, width, height);
+            const barCount = 20; 
+            const step = Math.floor(dataArray.length / barCount);
+            const barWidth = (width / barCount) - 2;
+            for(let i = 0; i < barCount; i++) {
+              const value = dataArray[i * step];
+              const percent = value / 255;
+              const barHeight = Math.max(2, (percent * percent) * height * 1.5); 
+              const x = i * (barWidth + 2);
+              const y = (height - barHeight) / 2;
+              ctx.fillStyle = value > 20 ? '#4ade80' : '#22c55e40';
+              ctx.beginPath();
+              ctx.roundRect(x, y, barWidth, barHeight, 2);
+              ctx.fill();
+            }
+          }
+        }
+
+        let sum = 0;
+        for (let i = 0; i < dataArray.length; i++) sum += dataArray[i];
+        
+        if (provider === 'openai') {
+           const avgEnergy = sum / dataArray.length;
+           if (avgEnergy > 25) { 
+               if (silenceTimerRef.current) { clearTimeout(silenceTimerRef.current); silenceTimerRef.current = null; }
+               if (avgEnergy > 40) hasSpeechRef.current = true;
+           } else {
+               // Use the ref here to ensure we call the latest version
+               if (!silenceTimerRef.current && openAISampleCountRef.current > 0) {
+                   silenceTimerRef.current = setTimeout(() => handleTurnCommitRef.current(), 800);
+               }
+           }
+        }
+        requestAnimationFrame(updateLevel);
+      };
+      updateLevel();
+
+      if (provider === 'openai') {
+         const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+         if (SpeechRecognition) {
+            const recognition = new SpeechRecognition();
+            recognition.continuous = true;
+            recognition.interimResults = true;
+            recognition.lang = 'en-US';
+            recognition.onresult = (event: any) => setInterimTranscript(Array.from(event.results).map((r: any) => r[0].transcript).join(''));
+            recognition.onend = () => { if (isCapturingRef.current && provider === 'openai') try { recognition.start(); } catch(e) {} };
+            recognition.start();
+            recognitionRef.current = recognition;
+         }
+      }
+
+      if (provider === 'gemini') {
+          const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+          const sessionPromise = ai.live.connect({
+            model: 'gemini-2.5-flash-native-audio-preview-12-2025',
+            callbacks: {
+              onopen: () => console.log("Gemini Live Connected"),
+              onmessage: async (message: LiveServerMessage) => {
+                if (message.serverContent?.inputTranscription?.text) {
+                  transcriptionBufferRef.current += message.serverContent.inputTranscription.text;
+                  setInterimTranscript(transcriptionBufferRef.current);
+                  if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
+                  const trimmed = transcriptionBufferRef.current.trim();
+                  if (trimmed.length > 1) {
+                    let timeoutMs = 600;
+                    const lastChar = trimmed.slice(-1);
+                    if (['?', '.', '!'].includes(lastChar)) timeoutMs = 250;
+                    else if (lastChar === ',') timeoutMs = 1200;
+                    // Use ref here
+                    silenceTimerRef.current = setTimeout(() => handleTurnCommitRef.current(), timeoutMs);
+                  }
+                }
+                // Use ref here
+                if (message.serverContent?.turnComplete && transcriptionBufferRef.current.trim().length > 0) handleTurnCommitRef.current();
+              },
+              onerror: (e: any) => setError("Live Session Error: " + (e.message || "Connection terminated")),
+              onclose: () => { if (isCapturingRef.current) stopCapturing(); }
+            },
+            config: {
+              responseModalities: [Modality.AUDIO],
+              speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Zephyr' } } },
+              inputAudioTranscription: {},
+              systemInstruction: "You are an attentive listener in a job interview. You strictly speak and understand ONLY English. If you hear other languages, ignore them or wait for English."
+            }
+          });
+          sessionPromise.then(sess => { sessionRef.current = sess; }).catch(err => { console.error(err); setError("Connection failed"); stopCapturing(); });
+      }
+
+      processor.onaudioprocess = (e) => {
+        const inputData = e.inputBuffer.getChannelData(0);
+        if (isCapturingRef.current) {
+           const pcm16 = resampleTo16k(inputData, ctx.sampleRate);
+           if (provider === 'gemini') {
+              if (sessionRef.current) try { sessionRef.current.sendRealtimeInput({ media: { data: encode(new Uint8Array(pcm16.buffer)), mimeType: 'audio/pcm;rate=16000' } }); } catch(err) {}
+           } else {
+              const floatChunk = new Float32Array(pcm16.length);
+              for(let i=0; i<pcm16.length; i++) floatChunk[i] = pcm16[i] / 32768.0;
+              openAIAudioBufferRef.current.push(floatChunk);
+              openAISampleCountRef.current += floatChunk.length;
+           }
+        }
+      };
+    } catch (err) { setError((err as Error).message); stopCapturing(); }
+  };
+
+  const clearHistory = () => { setChatHistory([]); transcriptionBufferRef.current = ''; setInterimTranscript(''); };
+
+  return (
+    <div className="flex flex-col h-screen max-w-full bg-[#0d0d0d] text-[#ececec] overflow-hidden font-sans selection:bg-blue-600/30">
+      <header className="flex items-center justify-between px-6 py-4 bg-[#0d0d0d] border-b border-[#222]">
+        <div className="flex items-center gap-3">
+          <div className="w-10 h-10 bg-blue-600 rounded-xl flex items-center justify-center shadow-lg shadow-blue-600/20">
+            <Zap className="text-white w-6 h-6" />
+          </div>
+          <div className="hidden sm:block">
+            <h1 className="text-lg font-bold tracking-tight">Interview Copilot</h1>
+            <p className={`text-[10px] font-black uppercase tracking-widest ${isCapturing ? 'text-green-500' : 'text-slate-500'}`}>
+              {isCapturing ? 'Listening (Real-time Mode)' : 'Ready'}
+            </p>
+          </div>
+        </div>
+        <div className="flex items-center gap-4">
+           <div className="flex bg-[#1a1a1a] rounded-xl border border-[#2d2d2d] p-1">
+              <button onClick={() => !isCapturing && setProvider('gemini')} className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${provider === 'gemini' ? 'bg-[#2d2d2d] text-white shadow-sm' : 'text-slate-500 hover:text-slate-300'} ${isCapturing ? 'opacity-50 cursor-not-allowed' : ''}`} disabled={isCapturing}>Gemini</button>
+              <button onClick={() => !isCapturing && setProvider('openai')} className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${provider === 'openai' ? 'bg-[#2d2d2d] text-white shadow-sm' : 'text-slate-500 hover:text-slate-300'} ${isCapturing ? 'opacity-50 cursor-not-allowed' : ''}`} disabled={isCapturing}>OpenAI</button>
+           </div>
+          <div className="flex items-center bg-[#1a1a1a] rounded-xl border border-[#2d2d2d] px-3 py-1.5 gap-3">
+            <button onClick={() => setMicEnabled(!micEnabled)} className={`p-1.5 rounded-lg transition-colors ${micEnabled ? 'text-blue-400' : 'text-slate-600'}`} title={micEnabled ? "Microphone On" : "Microphone Off"}><Mic size={18} /></button>
+            <button onClick={() => setSystemEnabled(!systemEnabled)} className={`p-1.5 rounded-lg transition-colors ${systemEnabled ? 'text-cyan-400' : 'text-slate-600'}`} title={systemEnabled ? "System Audio On" : "System Audio Off"}><Monitor size={18} /></button>
+          </div>
+          <button onClick={isCapturing ? stopCapturing : startCapturing} className={`flex items-center gap-2 px-6 py-2.5 rounded-xl font-bold text-sm transition-all shadow-lg active:scale-95 ${isCapturing ? 'bg-[#222] hover:bg-[#333] text-white' : 'bg-blue-600 hover:bg-blue-500 text-white'}`}>
+            {isCapturing ? <Square size={14} fill="currentColor" /> : <Play size={14} fill="currentColor" />}
+            {isCapturing ? 'End Session' : 'Start Session'}
+          </button>
+        </div>
+      </header>
+
+      <div className="flex flex-1 overflow-hidden relative">
+        <aside className="w-[68px] flex flex-col items-center py-6 gap-6 bg-[#0d0d0d] border-r border-[#222]">
+          <NavItem active={activeTab === 'setup'} onClick={() => setActiveTab('setup')} icon={<Settings />} />
+          <NavItem active={activeTab === 'copilot'} onClick={() => setActiveTab('copilot')} icon={<MessageSquare />} />
+          <NavItem active={activeTab === 'history'} onClick={() => setActiveTab('history')} icon={<History />} />
+          <NavItem active={activeTab === 'usage'} onClick={() => setActiveTab('usage')} icon={<PieChart />} />
+        </aside>
+
+        <main className="flex-1 flex flex-col bg-[#0d0d0d] relative">
+          {error && (
+            <div className="absolute top-4 left-1/2 -translate-x-1/2 z-[100] bg-red-500/10 border border-red-500/20 px-5 py-2 rounded-full backdrop-blur-xl flex items-center gap-3 animate-in slide-in-from-top-4 duration-300 shadow-xl">
+              <AlertCircle size={14} className="text-red-400" />
+              <span className="text-xs font-bold text-red-200 uppercase tracking-tight">{error}</span>
+              <button onClick={() => setError(null)} className="ml-2 hover:text-white"><X size={12} /></button>
+            </div>
+          )}
+           {warning && (
+            <div className="absolute top-16 left-1/2 -translate-x-1/2 z-[90] bg-yellow-500/10 border border-yellow-500/20 px-5 py-2 rounded-full backdrop-blur-xl flex items-center gap-3 animate-in slide-in-from-top-4 duration-300 shadow-xl">
+              <AlertCircle size={14} className="text-yellow-400" />
+              <span className="text-xs font-bold text-yellow-200 uppercase tracking-tight">{warning}</span>
+               <button onClick={() => setWarning(null)} className="ml-2 hover:text-white"><X size={12} /></button>
+            </div>
+          )}
+
+          {activeTab === 'setup' && (
+            <div className="h-full overflow-y-auto custom-scrollbar p-10 animate-in fade-in duration-500">
+              <div className="max-w-2xl mx-auto space-y-12">
+                <header className="space-y-2">
+                  <h2 className="text-3xl font-bold tracking-tight">Configuration</h2>
+                  <p className="text-slate-500 text-sm">Customize your interview assistant.</p>
+                </header>
+                <div className="grid gap-8">
+                  <div className="space-y-3">
+                    <label className="text-xs font-black text-purple-400 uppercase tracking-widest flex items-center gap-2"><Key size={14} /> OpenAI API Key</label>
+                    <input type="password" autoComplete="new-password" className="w-full bg-[#151515] border border-[#2d2d2d] rounded-2xl p-4 text-sm focus:border-purple-500/50 outline-none transition-all placeholder:text-slate-700 font-mono" placeholder="sk-proj-..." value={openAIKey} onChange={(e) => setOpenAIKey(e.target.value)} />
+                    <p className="text-[10px] text-slate-500">Not required for Gemini mode.</p>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-4">
+                     <div className="p-6 bg-[#1a1a1a] rounded-2xl border border-[#2d2d2d] space-y-4">
+                        <div className="flex items-center justify-between">
+                            <label className="text-xs font-black text-green-400 uppercase tracking-widest flex items-center gap-2"><Volume2 size={14} /> Mic Gain</label>
+                            <span className="text-xs font-mono text-slate-400">{micSensitivity.toFixed(1)}x</span>
+                        </div>
+                        <input type="range" min="0.5" max="5.0" step="0.1" value={micSensitivity} onChange={(e) => setMicSensitivity(parseFloat(e.target.value))} className="w-full h-2 bg-[#2d2d2d] rounded-lg appearance-none cursor-pointer accent-green-500" />
+                     </div>
+                     <div className="p-6 bg-[#1a1a1a] rounded-2xl border border-[#2d2d2d] space-y-4">
+                         <div className="flex items-center justify-between">
+                            <label className="text-xs font-black text-orange-400 uppercase tracking-widest flex items-center gap-2"><BarChart3 size={14} /> Response Length</label>
+                            <span className="text-xs font-mono text-slate-400">{context.responseLength}%</span>
+                         </div>
+                         <input type="range" min="10" max="100" step="10" value={context.responseLength} onChange={(e) => setContext(p => ({ ...p, responseLength: parseInt(e.target.value) }))} className="w-full h-2 bg-[#2d2d2d] rounded-lg appearance-none cursor-pointer accent-orange-500" />
+                         <div className="flex justify-between text-[10px] text-slate-500 font-bold uppercase">
+                             <span>Concise</span>
+                             <span>Detailed</span>
+                         </div>
+                     </div>
+                  </div>
+
+                  <div className="space-y-4">
+                    <label className="text-xs font-black text-orange-400 uppercase tracking-widest flex items-center gap-2"><Target size={14} /> Context & Role</label>
+                    <div className="grid grid-cols-2 gap-4">
+                       <input className="w-full bg-[#151515] border border-[#2d2d2d] rounded-xl px-4 py-2.5 text-sm focus:border-orange-500/50 outline-none transition-all placeholder:text-slate-700" placeholder="Target Role (e.g. Frontend Engineer)" value={context.role} onChange={(e) => setContext(p => ({ ...p, role: e.target.value }))} />
+                       <input className="w-full bg-[#151515] border border-[#2d2d2d] rounded-xl px-4 py-2.5 text-sm focus:border-orange-500/50 outline-none transition-all placeholder:text-slate-700" placeholder="Industry (e.g. Fintech)" value={context.domain} onChange={(e) => setContext(p => ({ ...p, domain: e.target.value }))} />
+                    </div>
+                  </div>
+
+                  <div className="space-y-6">
+                    <div className="space-y-2">
+                        <div className="flex justify-between items-end"><label className="text-xs font-black text-blue-400 uppercase tracking-widest flex items-center gap-2"><FileText size={14} /> Resume</label><FileUploadButton onTextExtracted={(text) => setContext(p => ({ ...p, resume: text }))} onError={setError} /></div>
+                        <textarea className="w-full h-32 bg-[#151515] border border-[#2d2d2d] rounded-2xl p-4 text-sm focus:border-blue-500/50 outline-none transition-all resize-none placeholder:text-slate-700 custom-scrollbar" placeholder="Paste resume..." value={context.resume} onChange={(e) => setContext(p => ({ ...p, resume: e.target.value }))} />
+                    </div>
+                    <div className="space-y-2">
+                         <div className="flex justify-between items-end"><label className="text-xs font-black text-cyan-400 uppercase tracking-widest flex items-center gap-2"><Briefcase size={14} /> Job Description</label><FileUploadButton onTextExtracted={(text) => setContext(p => ({ ...p, jobDescription: text }))} onError={setError} /></div>
+                         <textarea className="w-full h-32 bg-[#151515] border border-[#2d2d2d] rounded-2xl p-4 text-sm focus:border-cyan-500/50 outline-none transition-all resize-none placeholder:text-slate-700 custom-scrollbar" placeholder="Paste JD..." value={context.jobDescription} onChange={(e) => setContext(p => ({ ...p, jobDescription: e.target.value }))} />
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {activeTab === 'usage' && (
+             <div className="h-full overflow-y-auto custom-scrollbar p-10 animate-in fade-in duration-500">
+                <div className="max-w-4xl mx-auto space-y-12">
+                   <header>
+                      <h2 className="text-3xl font-bold tracking-tight">Session Usage</h2>
+                      <p className="text-slate-500 text-sm">Real-time cost estimation and token tracking.</p>
+                   </header>
+
+                   {/* Cost Overview */}
+                   <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+                      <div className="p-6 bg-[#1a1a1a] rounded-3xl border border-[#2d2d2d] flex flex-col justify-between h-40">
+                          <div className="flex justify-between items-start">
+                             <div className="p-2 bg-green-500/10 rounded-lg"><DollarSign size={20} className="text-green-500" /></div>
+                             <span className="text-[10px] uppercase font-black tracking-widest text-slate-500">Total Cost</span>
+                          </div>
+                          <div>
+                             <p className="text-3xl font-bold text-white">${(sessionUsage.gemini.totalCost + sessionUsage.openai.totalCost).toFixed(4)}</p>
+                             <p className="text-xs text-slate-500 mt-1">Combined session estimate</p>
+                          </div>
+                      </div>
+                      <div className="p-6 bg-[#1a1a1a] rounded-3xl border border-[#2d2d2d] flex flex-col justify-between h-40">
+                          <div className="flex justify-between items-start">
+                             <div className="p-2 bg-blue-500/10 rounded-lg"><Cpu size={20} className="text-blue-500" /></div>
+                             <span className="text-[10px] uppercase font-black tracking-widest text-slate-500">Gemini Usage</span>
+                          </div>
+                          <div>
+                             <p className="text-xl font-bold text-white">${sessionUsage.gemini.totalCost.toFixed(4)}</p>
+                             <div className="flex gap-3 mt-2 text-xs text-slate-500">
+                                <span>In: {(sessionUsage.gemini.inputTokens / 1000).toFixed(1)}k</span>
+                                <span>Out: {(sessionUsage.gemini.outputTokens / 1000).toFixed(1)}k</span>
+                             </div>
+                          </div>
+                      </div>
+                      <div className="p-6 bg-[#1a1a1a] rounded-3xl border border-[#2d2d2d] flex flex-col justify-between h-40">
+                          <div className="flex justify-between items-start">
+                             <div className="p-2 bg-purple-500/10 rounded-lg"><Zap size={20} className="text-purple-500" /></div>
+                             <span className="text-[10px] uppercase font-black tracking-widest text-slate-500">OpenAI Usage</span>
+                          </div>
+                          <div>
+                             <p className="text-xl font-bold text-white">${sessionUsage.openai.totalCost.toFixed(4)}</p>
+                             <div className="flex gap-3 mt-2 text-xs text-slate-500">
+                                <span>Tokens: {((sessionUsage.openai.inputTokens + sessionUsage.openai.outputTokens) / 1000).toFixed(1)}k</span>
+                                <span>Audio: {(sessionUsage.openai.audioSeconds / 60).toFixed(1)}m</span>
+                             </div>
+                          </div>
+                      </div>
+                   </div>
+
+                   {/* Detailed Logs */}
+                   <div className="space-y-6">
+                      <h3 className="text-sm font-bold uppercase text-slate-500 tracking-widest">Transaction Logs</h3>
+                      <div className="overflow-hidden rounded-2xl border border-[#2d2d2d]">
+                         <table className="w-full text-sm text-left text-slate-400">
+                            <thead className="text-xs text-slate-200 uppercase bg-[#1a1a1a]">
+                               <tr>
+                                  <th className="px-6 py-4 font-bold">Time</th>
+                                  <th className="px-6 py-4">Provider</th>
+                                  <th className="px-6 py-4">Action</th>
+                                  <th className="px-6 py-4">Model</th>
+                                  <th className="px-6 py-4">Details</th>
+                                  <th className="px-6 py-4 text-right">Cost</th>
+                               </tr>
+                            </thead>
+                            <tbody className="divide-y divide-[#2d2d2d] bg-[#151515]">
+                               {sessionUsage.logs.length === 0 ? (
+                                   <tr><td colSpan={6} className="px-6 py-8 text-center text-slate-600 italic">No activity recorded yet</td></tr>
+                               ) : (
+                                   sessionUsage.logs.map((log) => (
+                                       <tr key={log.id} className="hover:bg-[#1a1a1a] transition-colors">
+                                            <td className="px-6 py-4 font-mono text-xs">{new Date(log.timestamp).toLocaleTimeString()}</td>
+                                            <td className="px-6 py-4">
+                                                <span className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[10px] font-bold uppercase ${log.provider === 'gemini' ? 'bg-blue-500/10 text-blue-400' : 'bg-purple-500/10 text-purple-400'}`}>
+                                                    {log.provider === 'gemini' ? <Cpu size={10} /> : <Zap size={10} />}
+                                                    {log.provider}
+                                                </span>
+                                            </td>
+                                            <td className="px-6 py-4 font-medium text-slate-300">{log.type}</td>
+                                            <td className="px-6 py-4 text-xs font-mono">{log.model}</td>
+                                            <td className="px-6 py-4 text-xs text-slate-500">{log.details}</td>
+                                            <td className="px-6 py-4 text-right text-white font-mono">${log.cost.toFixed(5)}</td>
+                                       </tr>
+                                   ))
+                               )}
+                            </tbody>
+                         </table>
+                      </div>
+                   </div>
+                </div>
+             </div>
+          )}
+
+          {activeTab === 'copilot' && (
+            <div className="h-full flex flex-col max-w-4xl mx-auto w-full relative">
+              <div ref={scrollRef} className="flex-1 overflow-y-auto p-6 space-y-10 custom-scrollbar pb-52">
+                {chatHistory.length === 0 && !isCapturing && (
+                  <div className="h-full flex flex-col items-center justify-center space-y-6 opacity-30 select-none scale-100 group">
+                    <div className="w-16 h-16 bg-[#1a1a1a] rounded-[24px] border border-[#2d2d2d] flex items-center justify-center shadow-2xl transition-transform group-hover:scale-110">
+                      <Bot size={36} className="text-slate-500" />
+                    </div>
+                    <div className="text-center space-y-1">
+                      <p className="text-lg font-bold">Copilot Ready</p>
+                      <p className="text-sm">Start session to begin...</p>
+                    </div>
+                  </div>
+                )}
+                {chatHistory.map((msg) => (
+                  <div key={msg.id} className="flex gap-5 group animate-in fade-in slide-in-from-bottom-2 duration-500">
+                    <div className={`w-10 h-10 rounded-2xl flex-shrink-0 flex items-center justify-center shadow-lg ${msg.role === 'interviewer' ? 'bg-[#1a1a1a] border border-[#2d2d2d]' : 'bg-blue-600/10 border border-blue-500/30'}`}>
+                      {msg.role === 'interviewer' ? <User size={20} className="text-slate-400" /> : <Sparkles size={20} className="text-blue-400" />}
+                    </div>
+                    <div className="flex-1 space-y-3">
+                      <div className="flex items-center gap-2">
+                        <span className={`text-[10px] font-black uppercase tracking-[0.2em] ${msg.role === 'interviewer' ? 'text-slate-500' : 'text-blue-500'}`}>{msg.role === 'interviewer' ? 'Interviewer' : 'Answer'}</span>
+                      </div>
+                      <div className={`text-[15px] leading-relaxed p-6 rounded-[28px] ${msg.role === 'interviewer' ? 'text-slate-300 bg-transparent border-l-2 border-slate-800' : 'text-white font-medium bg-[#161616] border border-[#222] shadow-[0_20px_50px_rgba(0,0,0,0.3)]'}`}>
+                        {msg.role === 'interviewer' ? msg.text : <ReactMarkdown remarkPlugins={[remarkGfm]} components={{ p: ({children}) => <p className="mb-3 last:mb-0">{children}</p>, ul: ({children}) => <ul className="list-disc ml-4 mb-3 space-y-1 text-slate-200">{children}</ul>, ol: ({children}) => <ol className="list-decimal ml-4 mb-3 space-y-1 text-slate-200">{children}</ol>, li: ({children}) => <li className="pl-1">{children}</li>, strong: ({children}) => <strong className="text-blue-300 font-bold">{children}</strong>, h1: ({children}) => <h1 className="text-xl font-bold mb-3 text-blue-400 border-b border-blue-500/20 pb-2">{children}</h1>, h2: ({children}) => <h2 className="text-lg font-bold mb-2 text-blue-300">{children}</h2>, h3: ({children}) => <h3 className="text-md font-bold mb-2 text-blue-200">{children}</h3>, code: ({node, className, children, ...props}: any) => { const match = /language-(\w+)/.exec(className || ''); const isInline = !match && !String(children).includes('\n'); return isInline ? <code className="bg-[#2a2a2a] px-1.5 py-0.5 rounded text-yellow-300 font-mono text-sm border border-white/10" {...props}>{children}</code> : <div className="relative my-4 group"><div className="absolute top-0 right-0 px-3 py-1 text-[10px] text-slate-500 font-mono uppercase bg-[#1a1a1a] rounded-bl-lg border-b border-l border-[#333]">{match ? match[1] : 'code'}</div><code className={`block bg-[#0a0a0a] p-4 rounded-xl border border-[#333] font-mono text-sm overflow-x-auto text-slate-300 ${className}`} {...props}>{children}</code></div> }, blockquote: ({children}) => <blockquote className="border-l-4 border-blue-500/50 pl-4 italic text-slate-400 my-4 bg-blue-900/10 py-2 pr-2 rounded-r-lg">{children}</blockquote>, a: ({href, children}) => <a href={href} target="_blank" rel="noopener noreferrer" className="text-blue-400 hover:underline">{children}</a> }}>{msg.text}</ReactMarkdown>}
+                        {(msg.isGenerating && !msg.text) && <div className="flex items-center gap-3 text-blue-400 animate-pulse mt-2"><RefreshCw className="animate-spin" size={16} /><span className="text-xs">Generating...</span></div>}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+                {isCapturing && interimTranscript && (
+                  <div className="flex gap-5 group">
+                    <div className="w-10 h-10 rounded-2xl flex-shrink-0 flex items-center justify-center shadow-lg bg-[#1a1a1a] border border-[#2d2d2d]"><User size={20} className="text-green-500 animate-pulse" /></div>
+                    <div className="flex-1 space-y-3">
+                       <div className="flex items-center gap-2"><span className="text-[10px] font-black uppercase tracking-[0.2em] text-green-500 animate-pulse">Interviewer (Live)</span></div>
+                       <div className="text-[15px] leading-relaxed p-6 rounded-[28px] text-white bg-green-900/10 border-l-2 border-green-500/50">{interimTranscript}<span className="inline-block w-2 h-4 ml-1 align-middle bg-green-500 animate-pulse"></span></div>
+                    </div>
+                  </div>
+                )}
+              </div>
+              
+              {/* Bottom Control Bar */}
+              <div className="absolute bottom-0 left-0 right-0 p-6 bg-gradient-to-t from-[#0d0d0d] via-[#0d0d0d] to-transparent z-20">
+                 <div className="bg-[#151515] border border-[#2d2d2d] rounded-2xl p-4 shadow-2xl flex flex-col gap-4 animate-in slide-in-from-bottom-10 duration-500">
+                     {/* Manual Input Area & Regenerate */}
+                     <div className="flex gap-2 items-stretch">
+                         <form onSubmit={handleManualSubmit} className="flex gap-2 flex-1">
+                             <div className="relative flex-1">
+                                 <div className="absolute inset-y-0 left-3 flex items-center pointer-events-none">
+                                     <Keyboard size={14} className="text-slate-500" />
+                                 </div>
+                                 <input 
+                                     type="text" 
+                                     value={manualInput}
+                                     onChange={(e) => setManualInput(e.target.value)}
+                                     placeholder="Type a question directly (e.g. if audio fails)..."
+                                     className="w-full bg-[#0a0a0a] border border-[#333] rounded-xl pl-9 pr-4 py-3 text-sm text-white placeholder:text-slate-600 focus:border-blue-500/50 focus:ring-1 focus:ring-blue-500/20 outline-none transition-all"
+                                 />
+                             </div>
+                             <button type="submit" disabled={!manualInput.trim()} className="bg-blue-600 hover:bg-blue-500 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-xl px-4 flex items-center justify-center transition-all shadow-lg active:scale-95">
+                                 <Send size={16} />
+                             </button>
+                         </form>
+                         {chatHistory.some(m => m.isGenerating) ? (
+                            <button 
+                                onClick={handleStopGeneration}
+                                className="bg-red-900/20 hover:bg-red-900/40 border border-red-500/30 text-red-400 rounded-xl px-4 flex items-center justify-center transition-all shadow-lg active:scale-95 animate-in fade-in duration-200"
+                                title="Stop generating"
+                            >
+                                <Square size={16} fill="currentColor" className="opacity-90" />
+                            </button>
+                         ) : (
+                             <button 
+                                 onClick={handleRegenerate}
+                                 disabled={!chatHistory.some(m => m.role === 'interviewer')}
+                                 className="bg-[#2d2d2d] hover:bg-[#3d3d3d] border border-[#333] disabled:opacity-50 disabled:cursor-not-allowed text-slate-300 hover:text-white rounded-xl px-4 flex items-center justify-center transition-all shadow-lg active:scale-95 group"
+                                 title="Regenerate answer for last question"
+                             >
+                                 <RotateCcw size={16} className={`group-hover:-rotate-180 transition-transform duration-500`} />
+                             </button>
+                         )}
+                     </div>
+
+                     <div className="flex items-center justify-between border-t border-[#2d2d2d] pt-3">
+                         <div className="flex items-center gap-6">
+                             {/* Provider Status */}
+                             <div className="flex items-center gap-2">
+                                 {isCapturing ? (
+                                    <div className="flex items-center gap-2 text-green-500">
+                                        <span className="relative flex h-2.5 w-2.5"><span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-400 opacity-75"></span><span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-green-500"></span></span>
+                                        <span className="text-[10px] font-black uppercase tracking-widest hidden sm:block">{provider === 'gemini' ? 'Gemini Live' : 'OpenAI Voice'}</span>
+                                    </div>
+                                 ) : (
+                                     <span className="text-[10px] font-bold text-slate-500 uppercase tracking-widest">Ready</span>
+                                 )}
+                             </div>
+
+                             {/* Responsive Response Length Slider */}
+                             <div className="flex items-center gap-2 group border-l border-[#2d2d2d] pl-6">
+                                 <BarChart3 size={12} className="text-orange-400" />
+                                 <div className="flex flex-col w-24">
+                                     <span className="text-[8px] font-bold uppercase text-slate-500 mb-0.5 flex justify-between"><span>Short</span><span>Long</span></span>
+                                     <input 
+                                         type="range" 
+                                         min="10" 
+                                         max="100" 
+                                         step="10" 
+                                         value={context.responseLength} 
+                                         onChange={(e) => setContext(p => ({ ...p, responseLength: parseInt(e.target.value) }))} 
+                                         className="h-1 bg-[#2d2d2d] rounded-lg appearance-none cursor-pointer accent-orange-500" 
+                                     />
+                                 </div>
+                             </div>
+
+                             {/* Mic Sensitivity */}
+                             <div className="flex items-center gap-2 group border-l border-[#2d2d2d] pl-6 hidden sm:flex">
+                                 <Volume2 size={12} className="text-green-400" />
+                                 <input type="range" min="0.5" max="5.0" step="0.1" value={micSensitivity} onChange={(e) => setMicSensitivity(parseFloat(e.target.value))} className="w-20 h-1 bg-[#2d2d2d] rounded-lg appearance-none cursor-pointer accent-slate-500 hover:accent-green-500 transition-colors" />
+                             </div>
+                         </div>
+                         <canvas ref={visualizerCanvasRef} width={100} height={20} className="opacity-40" />
+                     </div>
+                 </div>
+              </div>
+            </div>
+          )}
+
+          {activeTab === 'history' && (
+            <div className="h-full overflow-y-auto custom-scrollbar p-10 animate-in fade-in duration-500">
+              <div className="max-w-3xl mx-auto space-y-8">
+                <header className="flex items-center justify-between">
+                  <div><h2 className="text-2xl font-bold tracking-tight">Transcript Log</h2><p className="text-slate-500 text-sm">English records only.</p></div>
+                  <button onClick={clearHistory} className="flex items-center gap-2 px-4 py-2 bg-red-500/10 text-red-400 border border-red-500/20 rounded-xl text-xs font-bold hover:bg-red-500/20 transition-all"><Trash2 size={14} /> Clear Logs</button>
+                </header>
+                <div className="space-y-4">
+                  {chatHistory.length === 0 ? <div className="h-64 flex flex-col items-center justify-center opacity-20 bg-[#151515] border border-[#2d2d2d] rounded-[32px]"><History size={48} /><p className="font-bold mt-4 tracking-widest uppercase text-xs">No records</p></div> : chatHistory.map((m) => (
+                      <div key={m.id} className="p-6 bg-[#151515] border border-[#2d2d2d] rounded-3xl transition-all hover:bg-[#1a1a1a] group">
+                        <div className="flex justify-between items-center mb-4"><span className={`text-[10px] font-black uppercase tracking-[0.2em] ${m.role === 'interviewer' ? 'text-slate-500' : 'text-blue-500'}`}>{m.role}</span><span className="text-[10px] text-slate-600 font-mono">{new Date(m.timestamp).toLocaleTimeString()}</span></div>
+                        <p className={`text-[14px] leading-relaxed ${m.role === 'interviewer' ? 'text-slate-400' : 'text-white font-medium'}`}>{m.text}</p>
+                      </div>
+                    ))}
+                </div>
+              </div>
+            </div>
+          )}
+        </main>
+      </div>
+
+      <style>{`
+        .custom-scrollbar::-webkit-scrollbar { width: 5px; }
+        .custom-scrollbar::-webkit-scrollbar-track { background: transparent; }
+        .custom-scrollbar::-webkit-scrollbar-thumb { background: #222; border-radius: 10px; }
+        .custom-scrollbar::-webkit-scrollbar-thumb:hover { background: #333; }
+        @keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
+        .animate-in { animation: fade-in 0.3s ease-out; }
+      `}</style>
+    </div>
+  );
+};
+
+const NavItem: React.FC<{ active: boolean; onClick: () => void; icon: React.ReactNode }> = ({ active, onClick, icon }) => (
+  <button onClick={onClick} className={`p-3.5 rounded-2xl transition-all duration-300 active:scale-90 shadow-sm ${active ? 'bg-blue-600 text-white shadow-blue-600/30 shadow-xl' : 'text-slate-600 hover:bg-[#1a1a1a] hover:text-slate-300'}`}>{React.isValidElement(icon) ? React.cloneElement(icon as React.ReactElement<any>, { size: 24 }) : icon}</button>
+);
+
+export default App;
