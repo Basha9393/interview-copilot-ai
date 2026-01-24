@@ -186,14 +186,15 @@ export async function generateChatCompletionOpenAI(
       'Authorization': `Bearer ${sanitizedKey}`
     },
     body: JSON.stringify({
-      model: 'gpt-4o',
+      model: 'gpt-4o-mini', // Much faster than gpt-4o, still high quality
       messages: [
         { role: 'system', content: systemPrompt },
         ...messages
       ],
       stream: true,
-      max_tokens: 400, // Increased to allow for dynamic length
-      stream_options: { include_usage: true } // Request usage stats
+      max_tokens: 400,
+      temperature: 0.7, // Balanced creativity
+      stream_options: { include_usage: true }
     })
   });
 

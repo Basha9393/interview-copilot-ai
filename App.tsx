@@ -30,7 +30,10 @@ import {
   BarChart3,
   Send,
   Keyboard,
-  RotateCcw
+  RotateCcw,
+  Minimize2,
+  Maximize2,
+  Eye
 } from 'lucide-react';
 import { GoogleGenAI, LiveServerMessage, Modality, GenerateContentResponse } from '@google/genai';
 import { encodeWAV, transcribeAudioOpenAI, generateChatCompletionOpenAI } from './openai';
@@ -38,6 +41,7 @@ import { CopilotContext, SessionUsage, UsageStats, UsageLogEntry } from './types
 import { extractTextFromFile } from './fileParser';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { StealthMode } from './StealthMode';
 
 interface ChatMessage {
   id: string;
@@ -53,8 +57,8 @@ const TARGET_SAMPLE_RATE = 16000;
 const COSTS = {
   GEMINI_INPUT_PER_1M: 0.075,
   GEMINI_OUTPUT_PER_1M: 0.30,
-  GPT4O_INPUT_PER_1M: 2.50,
-  GPT4O_OUTPUT_PER_1M: 10.00,
+  GPT4O_INPUT_PER_1M: 0.150, // GPT-4o-mini pricing (much cheaper!)
+  GPT4O_OUTPUT_PER_1M: 0.600, // GPT-4o-mini pricing
   WHISPER_PER_MIN: 0.006
 };
 
@@ -94,6 +98,28 @@ function isSelfReflection(transcript: string, lastAnswer: string): boolean {
   }
 
   return (matchCount / tWords.length) > 0.7;
+}
+
+// Helper to detect if a question seems complete
+function isCompleteQuestion(text: string): boolean {
+  const trimmed = text.trim();
+  
+  // Check for ending punctuation (strong signal)
+  if (/[.?!]$/.test(trimmed)) return true;
+  
+  // Check for common question patterns
+  const questionWords = ['what', 'why', 'how', 'when', 'where', 'who', 'which', 'can', 'could', 'would', 'should', 'is', 'are', 'do', 'does', 'did', 'tell', 'explain', 'describe'];
+  const lowerText = trimmed.toLowerCase();
+  const words = lowerText.split(/\s+/);
+  
+  // If it starts with a question word and has at least 5 words, likely complete
+  if (questionWords.some(qw => words[0] === qw) && words.length >= 5) return true;
+  
+  // If it has a subject + verb structure and 6+ words, likely complete
+  if (words.length >= 6) return true;
+  
+  // Otherwise, might be incomplete
+  return false;
 }
 
 const resampleTo16k = (audioData: Float32Array, origSampleRate: number): Int16Array => {
@@ -173,6 +199,7 @@ const App: React.FC = () => {
   const [isCapturing, setIsCapturing] = useState(false);
   const [activeTab, setActiveTab] = useState<'setup' | 'copilot' | 'history' | 'usage'>('copilot');
   const [manualInput, setManualInput] = useState('');
+  const [isMiniMode, setIsMiniMode] = useState(false);
   
   // Updated Context State
   const [context, setContext] = useState<CopilotContext>({ 
@@ -192,10 +219,20 @@ const App: React.FC = () => {
   // Settings
   const [micEnabled, setMicEnabled] = useState(false);
   const [systemEnabled, setSystemEnabled] = useState(true);
+  const [audioInputMode, setAudioInputMode] = useState<'mic' | 'blackhole' | 'screenshare'>('blackhole');
+  const [availableAudioDevices, setAvailableAudioDevices] = useState<MediaDeviceInfo[]>([]);
+  const [hasBlackHole, setHasBlackHole] = useState(false);
   
   const [micSensitivity, setMicSensitivity] = useState(1.5);
   const [provider, setProvider] = useState<'gemini' | 'openai'>('gemini');
+  const [transcriptionMode, setTranscriptionMode] = useState<'gemini-live' | 'whisper'>('gemini-live');
   const [isProcessingOpenAI, setIsProcessingOpenAI] = useState(false);
+  const [isAIReady, setIsAIReady] = useState(false);
+  
+  // Fragment buffering: stores incomplete questions
+  const pendingFragmentsRef = useRef<string[]>([]);
+  const lastFragmentTimeRef = useRef<number>(0);
+  const fragmentTimeoutRef = useRef<NodeJS.Timeout | null>(null);
 
   // Usage Stats
   const [sessionUsage, setSessionUsage] = useState<SessionUsage>({
@@ -204,13 +241,13 @@ const App: React.FC = () => {
     logs: []
   });
 
-  const [openAIKey, setOpenAIKey] = useState<string>(() => {
+  const openAIKey = (() => {
     try {
         return process.env.OPENAI_API_KEY ? process.env.OPENAI_API_KEY.replace(/['"]/g, '').trim() : '';
     } catch {
         return '';
     }
-  });
+  })();
 
   const audioContextRef = useRef<AudioContext | null>(null);
   const inputGainRef = useRef<GainNode | null>(null);
@@ -234,13 +271,74 @@ const App: React.FC = () => {
   const scrollRef = useRef<HTMLDivElement>(null);
   const visualizerCanvasRef = useRef<HTMLCanvasElement>(null);
   const isCapturingRef = useRef<boolean>(false);
+  const userHasScrolledRef = useRef<boolean>(false); // Track if user manually scrolled
+  const isAIReadyRef = useRef<boolean>(false); // Sync ref for audio processing
+  const didLogWaitingRef = useRef<boolean>(false); // For logging
 
   useEffect(() => {
     chatHistoryRef.current = chatHistory;
   }, [chatHistory]);
 
+  // Update isAIReady ref when state changes
   useEffect(() => {
-    if (scrollRef.current) {
+    isAIReadyRef.current = isAIReady;
+    if (isAIReady) {
+      didLogWaitingRef.current = false; // Reset log flag when ready
+    }
+  }, [isAIReady]);
+
+  // Detect available audio devices and BlackHole on mount
+  useEffect(() => {
+    const detectAudioDevices = async () => {
+      try {
+        // Request microphone permission first to get device labels
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          stream.getTracks().forEach(track => track.stop()); // Immediately stop, we just needed permission
+        } catch (permErr) {
+          console.warn('Microphone permission needed to detect audio devices:', permErr);
+        }
+        
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const audioInputs = devices.filter(d => d.kind === 'audioinput');
+        setAvailableAudioDevices(audioInputs);
+        
+        console.log('📋 Available audio inputs:', audioInputs.map(d => d.label || d.deviceId));
+        
+        // Check for BlackHole - check both label and deviceId
+        const blackHoleDevice = audioInputs.find(d => {
+          const label = (d.label || '').toLowerCase();
+          const deviceId = (d.deviceId || '').toLowerCase();
+          return label.includes('blackhole') || 
+                 label.includes('black hole') ||
+                 deviceId.includes('blackhole');
+        });
+        
+        setHasBlackHole(!!blackHoleDevice);
+        
+        if (blackHoleDevice) {
+          console.log('✅ BlackHole detected:', blackHoleDevice.label || blackHoleDevice.deviceId);
+        } else {
+          console.log('⚠️ BlackHole not found. Available devices:', audioInputs.length);
+          console.log('💡 If you just installed BlackHole, you may need to restart your Mac.');
+        }
+      } catch (e) {
+        console.error('Failed to enumerate devices:', e);
+      }
+    };
+    
+    detectAudioDevices();
+    
+    // Re-detect when devices change
+    navigator.mediaDevices.addEventListener('devicechange', detectAudioDevices);
+    return () => {
+      navigator.mediaDevices.removeEventListener('devicechange', detectAudioDevices);
+    };
+  }, []);
+
+  // Smart auto-scroll: only scroll to bottom if user hasn't manually scrolled up
+  useEffect(() => {
+    if (scrollRef.current && !userHasScrolledRef.current) {
       const behavior = interimTranscript ? 'auto' : 'smooth';
       scrollRef.current.scrollTo({ top: scrollRef.current.scrollHeight, behavior });
     }
@@ -252,23 +350,100 @@ const App: React.FC = () => {
     }
   }, [micSensitivity]);
 
-  // Dynamic Mute/Unmute for Microphone
+  // Dynamic audio source switching during active session
   useEffect(() => {
-    if (micStreamRef.current) {
-      micStreamRef.current.getAudioTracks().forEach(track => {
-        track.enabled = micEnabled;
-      });
-    }
-  }, [micEnabled]);
+    if (!isCapturing) return; // Only apply during active session
 
-  // Dynamic Mute/Unmute for System Audio
-  useEffect(() => {
-    if (sysStreamRef.current) {
-      sysStreamRef.current.getAudioTracks().forEach(track => {
-        track.enabled = systemEnabled;
-      });
-    }
-  }, [systemEnabled]);
+    const handleAudioSourceChange = async () => {
+      const ctx = audioContextRef.current;
+      const inputGain = inputGainRef.current;
+      if (!ctx || !inputGain) return;
+
+      // Handle microphone
+      if (micEnabled && !micStreamRef.current) {
+        // Add microphone stream
+        try {
+          const micStream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+              channelCount: 1,
+              sampleRate: 16000
+            }
+          });
+          micStreamRef.current = micStream;
+          ctx.createMediaStreamSource(micStream).connect(inputGain);
+          console.log('🎤 Microphone added to session');
+        } catch (e) {
+          console.warn('Failed to add microphone:', e);
+          setMicEnabled(false);
+        }
+      } else if (!micEnabled && micStreamRef.current) {
+        // Remove microphone stream
+        micStreamRef.current.getTracks().forEach(t => t.stop());
+        micStreamRef.current = null;
+        console.log('🎤 Microphone removed from session');
+      }
+
+      // Handle system audio
+      if (systemEnabled && !sysStreamRef.current) {
+        // Add system audio stream
+        try {
+          let sysStream: MediaStream | null = null;
+
+          if (hasBlackHole && audioInputMode === 'blackhole') {
+            const blackHoleDevice = availableAudioDevices.find(d =>
+              d.label.toLowerCase().includes('blackhole') ||
+              d.label.toLowerCase().includes('black hole')
+            );
+
+            if (blackHoleDevice) {
+              sysStream = await navigator.mediaDevices.getUserMedia({
+                audio: {
+                  deviceId: { exact: blackHoleDevice.deviceId },
+                  echoCancellation: false,
+                  noiseSuppression: false,
+                  autoGainControl: false,
+                  channelCount: 2,
+                  sampleRate: 16000
+                }
+              });
+              console.log('🖥️ BlackHole system audio added to session');
+            }
+          } else {
+            sysStream = await (navigator.mediaDevices as any).getDisplayMedia({
+              video: { width: 1, height: 1, displaySurface: 'monitor' },
+              audio: {
+                echoCancellation: true,
+                noiseSuppression: true,
+                autoGainControl: true
+              },
+              selfBrowserSurface: 'exclude'
+            });
+            console.log('🖥️ Screen sharing system audio added to session');
+          }
+
+          if (sysStream) {
+            sysStreamRef.current = sysStream;
+            ctx.createMediaStreamSource(sysStream).connect(inputGain);
+          }
+        } catch (e: any) {
+          console.warn('Failed to add system audio:', e);
+          setSystemEnabled(false);
+          setWarning('System audio blocked/cancelled.');
+          setTimeout(() => setWarning(null), 5000);
+        }
+      } else if (!systemEnabled && sysStreamRef.current) {
+        // Remove system audio stream
+        sysStreamRef.current.getTracks().forEach(t => t.stop());
+        sysStreamRef.current = null;
+        console.log('🖥️ System audio removed from session');
+      }
+    };
+
+    handleAudioSourceChange();
+  }, [micEnabled, systemEnabled, isCapturing, hasBlackHole, audioInputMode, availableAudioDevices]);
 
   // Use functional updates to ensure we always add to the latest state
   const addUsage = useCallback((type: 'gemini' | 'openai', delta: Partial<UsageStats>, logDetail?: { model: string, type: string, detailStr: string }) => {
@@ -321,7 +496,190 @@ const App: React.FC = () => {
     });
   }, []);
 
+  // Hot-swap transcription mode during active session
+  const handleTranscriptionModeSwitch = useCallback(async (newMode: 'gemini-live' | 'whisper') => {
+    if (!isCapturing) {
+      setTranscriptionMode(newMode);
+      return;
+    }
+
+    console.log(`🔄 Hot-swapping transcription: ${transcriptionMode} → ${newMode}`);
+    
+    if (transcriptionMode === newMode) return; // Already in this mode
+    
+    // Clear any previous warnings/errors
+    setWarning(null);
+    setError(null);
+
+    // Switch from Gemini Live to Whisper
+    if (transcriptionMode === 'gemini-live' && newMode === 'whisper') {
+      // Save any interim transcript
+      const pendingText = transcriptionBufferRef.current.trim();
+      
+      // Disconnect Gemini Live
+      if (sessionRef.current) {
+        try {
+          sessionRef.current.close();
+          sessionRef.current = null;
+          console.log('🔌 Gemini Live disconnected');
+        } catch (e) {
+          console.warn('Error closing Gemini Live:', e);
+        }
+      }
+      
+      // Initialize Whisper mode
+      openAIAudioBufferRef.current = [];
+      openAISampleCountRef.current = 0;
+      hasSpeechRef.current = false;
+      
+      setTranscriptionMode(newMode);
+      setIsAIReady(true); // Whisper is always ready
+      console.log('✅ Switched to Whisper mode');
+    }
+    
+    // Switch from Whisper to Gemini Live
+    if (transcriptionMode === 'whisper' && newMode === 'gemini-live') {
+      // Process any pending Whisper audio first
+      if (openAISampleCountRef.current > 3200 && hasSpeechRef.current) {
+        console.log('📦 Processing pending Whisper audio before switch...');
+        await handleTurnCommitRef.current();
+        await new Promise(resolve => setTimeout(resolve, 500)); // Brief pause
+      }
+      
+      // Initialize Gemini Live
+      setIsAIReady(false);
+      const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+      try {
+        const session = await ai.live.connect({
+          model: 'gemini-2.0-flash-exp',
+          callbacks: {
+            onopen: () => {
+              console.log("✅ Gemini Live Connected (hot-swapped)");
+              setIsAIReady(true);
+              isAIReadyRef.current = true;
+            },
+            onmessage: async (message: any) => {
+              if (message.serverContent?.inputTranscription?.text) {
+                const transcribedText = message.serverContent.inputTranscription.text;
+                if (containsNonLatin(transcribedText)) return;
+                transcriptionBufferRef.current += transcribedText;
+                setInterimTranscript(transcriptionBufferRef.current);
+              }
+              if (message.serverContent?.modelTurn && provider === 'openai') return;
+              if (message.serverContent?.turnComplete && transcriptionBufferRef.current.trim().length > 0) {
+                handleTurnCommitRef.current();
+              }
+            },
+            onerror: (e: any) => {
+              console.error("❌ Gemini Live Error:", e);
+              setError("Live Session Error: " + (e.message || "Connection terminated"));
+            },
+            onclose: () => {
+              console.warn("⚠️ Gemini Live session closed");
+            }
+          },
+          config: {
+            responseModalities: provider === 'openai' ? [Modality.TEXT] : [Modality.AUDIO],
+            speechConfig: provider === 'gemini' ? {
+              voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Zephyr' } },
+              languageCode: 'en-US'
+            } : undefined,
+            inputAudioTranscription: {},
+            systemInstruction: provider === 'openai'
+              ? "You are a transcription service. ONLY transcribe the audio to English text. Do NOT respond or provide answers. Transcribe everything accurately in English (en-US). Ignore non-English audio."
+              : "You are an attentive listener in a job interview. You ONLY speak and transcribe English (en-US). If you detect non-English audio, completely ignore it and wait for English input. Never respond to or acknowledge non-English content. Transcribe all audio input as English."
+          }
+        });
+        sessionRef.current = session;
+        setTranscriptionMode(newMode);
+        console.log('✅ Switched to Gemini Live mode');
+      } catch (err: any) {
+        console.error('❌ Failed to initialize Gemini Live:', err);
+        setError('Failed to switch to Live mode: ' + err.message);
+      }
+    }
+  }, [isCapturing, transcriptionMode, provider]);
+
+  // Hot-swap AI provider during active session
+  const handleAIProviderSwitch = useCallback(async (newProvider: 'gemini' | 'openai') => {
+    console.log(`🔄 Hot-swapping AI: ${provider} → ${newProvider}`);
+    
+    if (provider === newProvider) return; // Already using this provider
+    
+    // Clear any previous warnings/errors
+    setWarning(null);
+    setError(null);
+    
+    setProvider(newProvider);
+    
+    // If using Gemini Live, reconnect with new config
+    if (isCapturing && transcriptionMode === 'gemini-live' && sessionRef.current) {
+      console.log('🔄 Reconnecting Gemini Live with new AI provider config...');
+      
+      // Close existing session
+      try {
+        sessionRef.current.close();
+      } catch (e) {
+        console.warn('Error closing session:', e);
+      }
+      
+      setIsAIReady(false);
+      
+      // Reconnect with new config
+      const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+      try {
+        const session = await ai.live.connect({
+          model: 'gemini-2.0-flash-exp',
+          callbacks: {
+            onopen: () => {
+              console.log(`✅ Gemini Live reconnected for ${newProvider} AI`);
+              setIsAIReady(true);
+              isAIReadyRef.current = true;
+            },
+            onmessage: async (message: any) => {
+              if (message.serverContent?.inputTranscription?.text) {
+                const transcribedText = message.serverContent.inputTranscription.text;
+                if (containsNonLatin(transcribedText)) return;
+                transcriptionBufferRef.current += transcribedText;
+                setInterimTranscript(transcriptionBufferRef.current);
+              }
+              if (message.serverContent?.modelTurn && newProvider === 'openai') return;
+              if (message.serverContent?.turnComplete && transcriptionBufferRef.current.trim().length > 0) {
+                handleTurnCommitRef.current();
+              }
+            },
+            onerror: (e: any) => {
+              console.error("❌ Gemini Live Error:", e);
+            },
+            onclose: () => {
+              console.warn("⚠️ Gemini Live session closed");
+            }
+          },
+          config: {
+            responseModalities: newProvider === 'openai' ? [Modality.TEXT] : [Modality.AUDIO],
+            speechConfig: newProvider === 'gemini' ? {
+              voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Zephyr' } },
+              languageCode: 'en-US'
+            } : undefined,
+            inputAudioTranscription: {},
+            systemInstruction: newProvider === 'openai'
+              ? "You are a transcription service. ONLY transcribe the audio to English text. Do NOT respond or provide answers. Transcribe everything accurately in English (en-US). Ignore non-English audio."
+              : "You are an attentive listener in a job interview. You ONLY speak and transcribe English (en-US). If you detect non-English audio, completely ignore it and wait for English input. Never respond to or acknowledge non-English content. Transcribe all audio input as English."
+          }
+        });
+        sessionRef.current = session;
+        console.log(`✅ AI provider switched to ${newProvider}`);
+      } catch (err: any) {
+        console.error('❌ Failed to reconnect Gemini Live:', err);
+        setError('Failed to switch AI provider: ' + err.message);
+      }
+    } else {
+      console.log(`✅ AI provider switched to ${newProvider}`);
+    }
+  }, [provider, isCapturing, transcriptionMode]);
+
   const stopCapturing = useCallback(() => {
+    setIsAIReady(false); // Mark AI as not ready
     isCapturingRef.current = false;
     setIsCapturing(false);
     setIsProcessingOpenAI(false);
@@ -330,6 +688,14 @@ const App: React.FC = () => {
       clearTimeout(silenceTimerRef.current);
       silenceTimerRef.current = null;
     }
+    
+    // Clear fragment buffer and timeout
+    if (fragmentTimeoutRef.current) {
+      clearTimeout(fragmentTimeoutRef.current);
+      fragmentTimeoutRef.current = null;
+    }
+    pendingFragmentsRef.current = [];
+    lastFragmentTimeRef.current = 0;
 
     [micStreamRef, sysStreamRef].forEach(ref => {
       if (ref.current) {
@@ -396,7 +762,7 @@ const App: React.FC = () => {
       newHistory.push({
         id: copilotMsgId,
         role: 'copilot',
-        text: '',
+        text: '✨ Thinking...', // Immediate visual feedback
         timestamp: Date.now(),
         isGenerating: true
       });
@@ -481,7 +847,7 @@ const App: React.FC = () => {
                 outputTokens: usage.completion_tokens,
                 requestCount: 1
             }, {
-                model: 'gpt-4o',
+                model: 'gpt-4o-mini',
                 type: 'Completion',
                 detailStr: `${usage.prompt_tokens} in / ${usage.completion_tokens} out`
             });
@@ -494,7 +860,7 @@ const App: React.FC = () => {
                 outputTokens: estOutput,
                 requestCount: 1
             }, {
-                model: 'gpt-4o',
+                model: 'gpt-4o-mini',
                 type: 'Completion',
                 detailStr: `~${Math.round(estInput + estOutput)} chars`
             });
@@ -505,7 +871,7 @@ const App: React.FC = () => {
         // Gemini Generation
         const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
         const responseStream = await ai.models.generateContentStream({
-          model: 'gemini-3-flash-preview', 
+          model: 'gemini-2.0-flash-exp', // Latest and fastest Gemini model
           contents: systemPrompt + "\n" + userPrompt,
         });
 
@@ -578,27 +944,84 @@ const App: React.FC = () => {
   }, [context, openAIKey, addUsage]);
 
   const handleTurnCommit = useCallback(async () => {
-      if (provider === 'gemini') {
+      // For Gemini Live transcription (works with both AI providers)
+      if (transcriptionMode === 'gemini-live') {
           const finalText = transcriptionBufferRef.current.trim();
           if (finalText.length > 1) {
             transcriptionBufferRef.current = '';
             setInterimTranscript('');
             if (silenceTimerRef.current) { clearTimeout(silenceTimerRef.current); silenceTimerRef.current = null; }
 
-            // Strict language check for Gemini (drops non-English transcription)
+            // Strict language check (drops non-English transcription)
             if (containsNonLatin(finalText)) return;
 
             if (isSelfReflection(finalText, lastCopilotResponseRef.current)) return;
 
+            // 🆕 FRAGMENT BUFFERING LOGIC
+            const now = Date.now();
+            const timeSinceLastFragment = now - lastFragmentTimeRef.current;
+            
+            // If this seems incomplete OR it's within 3 seconds of the last fragment, buffer it
+            if (!isCompleteQuestion(finalText) || (timeSinceLastFragment < 3000 && pendingFragmentsRef.current.length > 0)) {
+              console.log('🧩 Buffering incomplete fragment:', finalText);
+              pendingFragmentsRef.current.push(finalText);
+              lastFragmentTimeRef.current = now;
+              
+              // Show buffered fragments in UI (optional feedback)
+              setInterimTranscript(`[Buffering: ${pendingFragmentsRef.current.join(' → ')}]`);
+              
+              // Clear any existing timeout
+              if (fragmentTimeoutRef.current) {
+                clearTimeout(fragmentTimeoutRef.current);
+              }
+              
+              // Auto-process buffered fragments after 5 seconds of no new speech
+              fragmentTimeoutRef.current = setTimeout(() => {
+                if (pendingFragmentsRef.current.length > 0) {
+                  console.log('⏰ Auto-processing buffered fragments after timeout:', pendingFragmentsRef.current);
+                  const combinedText = pendingFragmentsRef.current.join(' ');
+                  pendingFragmentsRef.current = [];
+                  setInterimTranscript('');
+
             setChatHistory(prev => [...prev, { 
               id: Math.random().toString(), 
               role: 'interviewer', 
-              text: finalText, 
+                    text: combinedText, 
               timestamp: Date.now() 
             }]);
-            generateAnswer(finalText, 'gemini');
+                  generateAnswer(combinedText, provider);
+                }
+              }, 5000); // 5 seconds timeout
+              
+              return; // Don't process yet
+            }
+            
+            // Clear fragment timeout if we're processing now
+            if (fragmentTimeoutRef.current) {
+              clearTimeout(fragmentTimeoutRef.current);
+              fragmentTimeoutRef.current = null;
+            }
+            
+            // If we have buffered fragments, combine them with this complete question
+            let fullQuestion = finalText;
+            if (pendingFragmentsRef.current.length > 0) {
+              console.log('🔗 Combining fragments:', pendingFragmentsRef.current, '→', finalText);
+              fullQuestion = [...pendingFragmentsRef.current, finalText].join(' ');
+              pendingFragmentsRef.current = []; // Clear buffer
+            }
+            
+            lastFragmentTimeRef.current = now;
+
+            setChatHistory(prev => [...prev, { 
+              id: Math.random().toString(), 
+              role: 'interviewer', 
+              text: fullQuestion, 
+              timestamp: Date.now() 
+            }]);
+            // ⭐ KEY CHANGE: Route to the selected AI provider, not transcription method
+            generateAnswer(fullQuestion, provider);
           }
-      } else {
+      } else if (transcriptionMode === 'whisper') {
           if (openAISampleCountRef.current > 3200 && hasSpeechRef.current) { 
              if (silenceTimerRef.current) { clearTimeout(silenceTimerRef.current); silenceTimerRef.current = null; }
              
@@ -651,7 +1074,8 @@ const App: React.FC = () => {
                           text: text, 
                           timestamp: Date.now() 
                       }]);
-                      generateAnswer(text, 'openai');
+                      // Route to selected AI provider
+                      generateAnswer(text, provider);
                  }
              } catch (e: any) {
                  console.error("OpenAI Transcribe Error", e);
@@ -669,7 +1093,7 @@ const App: React.FC = () => {
              hasSpeechRef.current = false;
           }
       }
-  }, [generateAnswer, provider, openAIKey, stopCapturing, addUsage]);
+  }, [generateAnswer, provider, transcriptionMode, openAIKey, stopCapturing, addUsage]);
 
   // CRITICAL: Use a ref to hold the latest handleTurnCommit function.
   // This ensures that asynchronous callbacks from the audio/AI session (which are defined once at start)
@@ -711,13 +1135,17 @@ const App: React.FC = () => {
   }, []);
 
   const startCapturing = async () => {
-    // Check OpenAI Key Validity
-    if (provider === 'openai') {
-      if (!openAIKey || openAIKey.length < 5) {
+    // Check API Key Validity
+    if (provider === 'openai' && (!openAIKey || openAIKey.length < 5)) {
         setError("OpenAI Key missing. Please add it in Settings.");
         setActiveTab('setup');
         return;
       }
+    
+    if (transcriptionMode === 'gemini-live' && !process.env.API_KEY) {
+      setError("Gemini API Key missing. Please add it to .env file.");
+      setActiveTab('setup');
+      return;
     }
 
     try {
@@ -732,13 +1160,73 @@ const App: React.FC = () => {
       let sysStream: MediaStream | null = null;
 
       if (micEnabled) {
-        try { micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1, sampleRate: 16000 } }); micStreamRef.current = micStream; } catch (e) { console.warn("Mic failed", e); }
+        try { 
+          micStream = await navigator.mediaDevices.getUserMedia({ 
+            audio: { 
+              echoCancellation: true, 
+              noiseSuppression: true, 
+              autoGainControl: true, 
+              channelCount: 1, 
+              sampleRate: 16000 
+            } 
+          }); 
+          micStreamRef.current = micStream; 
+        } catch (e) { 
+          console.warn("Mic failed", e); 
+        }
       }
 
       if (systemEnabled) {
-        try { sysStream = await (navigator.mediaDevices as any).getDisplayMedia({ video: { width: 1, height: 1, displaySurface: 'monitor' }, audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, selfBrowserSurface: 'exclude' }); sysStreamRef.current = sysStream; } catch (e: any) { 
-          console.warn("Sys audio failed", e);
-          if (micStream) { setWarning("System audio blocked/cancelled. Using Mic only."); setSystemEnabled(false); setTimeout(() => setWarning(null), 5000); }
+        // Try BlackHole first if available
+        if (hasBlackHole && audioInputMode === 'blackhole') {
+          try {
+            const blackHoleDevice = availableAudioDevices.find(d => 
+              d.label.toLowerCase().includes('blackhole') || 
+              d.label.toLowerCase().includes('black hole')
+            );
+            
+            if (blackHoleDevice) {
+              sysStream = await navigator.mediaDevices.getUserMedia({
+                audio: {
+                  deviceId: { exact: blackHoleDevice.deviceId },
+                  echoCancellation: false, // Don't modify system audio
+                  noiseSuppression: false,
+                  autoGainControl: false,
+                  channelCount: 2,
+                  sampleRate: 16000
+                }
+              });
+              sysStreamRef.current = sysStream;
+              console.log('✅ Using BlackHole for system audio');
+            }
+          } catch (e: any) {
+            console.warn("BlackHole capture failed:", e);
+            setWarning("BlackHole capture failed. Check Audio MIDI Setup configuration.");
+            setSystemEnabled(false);
+            setTimeout(() => setWarning(null), 5000);
+          }
+        } else {
+          // Fallback to screen sharing for system audio
+          try { 
+            sysStream = await (navigator.mediaDevices as any).getDisplayMedia({ 
+              video: { width: 1, height: 1, displaySurface: 'monitor' }, 
+              audio: { 
+                echoCancellation: true, 
+                noiseSuppression: true, 
+                autoGainControl: true 
+              }, 
+              selfBrowserSurface: 'exclude' 
+            }); 
+            sysStreamRef.current = sysStream;
+            console.log('✅ Using screen sharing for system audio');
+          } catch (e: any) { 
+            console.warn("System audio failed", e);
+            if (micStream) { 
+              setWarning("System audio blocked/cancelled. Using Mic only."); 
+              setSystemEnabled(false); 
+              setTimeout(() => setWarning(null), 5000); 
+            }
+          }
         }
       }
 
@@ -765,6 +1253,7 @@ const App: React.FC = () => {
 
       isCapturingRef.current = true;
       setIsCapturing(true); 
+      setIsAIReady(true); // Mark AI as ready
       setActiveTab('copilot');
 
       const updateLevel = () => {
@@ -799,15 +1288,29 @@ const App: React.FC = () => {
         let sum = 0;
         for (let i = 0; i < dataArray.length; i++) sum += dataArray[i];
         
-        if (provider === 'openai') {
+        // Audio energy-based silence detection for both Whisper and Live modes
+        if (transcriptionMode === 'whisper' || transcriptionMode === 'gemini-live') {
            const avgEnergy = sum / dataArray.length;
            if (avgEnergy > 25) { 
+               // Audio detected - cancel any pending timer
                if (silenceTimerRef.current) { clearTimeout(silenceTimerRef.current); silenceTimerRef.current = null; }
                if (avgEnergy > 40) hasSpeechRef.current = true;
            } else {
-               // Use the ref here to ensure we call the latest version
-               if (!silenceTimerRef.current && openAISampleCountRef.current > 0) {
-                   silenceTimerRef.current = setTimeout(() => handleTurnCommitRef.current(), 800);
+               // Silence detected - start timer if not already running
+               if (!silenceTimerRef.current) {
+                   if (transcriptionMode === 'whisper') {
+                       // Whisper: Check if we have enough audio samples
+                       if (openAISampleCountRef.current > 0) {
+                           silenceTimerRef.current = setTimeout(() => handleTurnCommitRef.current(), 500);
+                       }
+                   } else if (transcriptionMode === 'gemini-live') {
+                       // Live: Check if we have at least 4 words (prevents cutting off mid-sentence)
+                       const transcriptText = transcriptionBufferRef.current.trim();
+                       const wordCount = transcriptText.split(/\s+/).length;
+                       if (wordCount >= 4) {
+                           silenceTimerRef.current = setTimeout(() => handleTurnCommitRef.current(), 500);
+                       }
+                   }
                }
            }
         }
@@ -815,7 +1318,9 @@ const App: React.FC = () => {
       };
       updateLevel();
 
-      if (provider === 'openai') {
+      // Web Speech API for visual display (Whisper mode only)
+      // For Live+OpenAI, we use Gemini Live transcription
+      if (transcriptionMode === 'whisper') {
          const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
          if (SpeechRecognition) {
             const recognition = new SpeechRecognition();
@@ -823,61 +1328,127 @@ const App: React.FC = () => {
             recognition.interimResults = true;
             recognition.lang = 'en-US';
             recognition.onresult = (event: any) => setInterimTranscript(Array.from(event.results).map((r: any) => r[0].transcript).join(''));
-            recognition.onend = () => { if (isCapturingRef.current && provider === 'openai') try { recognition.start(); } catch(e) {} };
+            recognition.onend = () => { if (isCapturingRef.current && transcriptionMode === 'whisper') try { recognition.start(); } catch(e) {} };
             recognition.start();
             recognitionRef.current = recognition;
          }
       }
 
-      if (provider === 'gemini') {
+      // Gemini Live transcription (works for both Gemini and OpenAI)
+      // When using OpenAI, we just use Gemini for transcription and ignore its model responses
+      if (transcriptionMode === 'gemini-live') {
           const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
           const sessionPromise = ai.live.connect({
-            model: 'gemini-2.5-flash-native-audio-preview-12-2025',
+            model: 'gemini-2.0-flash-exp', // Latest Gemini 2.0 Flash with live audio
             callbacks: {
-              onopen: () => console.log("Gemini Live Connected"),
+              onopen: () => {
+                console.log("✅ Gemini Live Connected - Transcription Active");
+                setIsAIReady(true); // Confirm connection
+                isAIReadyRef.current = true; // Update ref immediately for audio processing
+              },
               onmessage: async (message: LiveServerMessage) => {
+                // Log all messages for debugging
                 if (message.serverContent?.inputTranscription?.text) {
-                  transcriptionBufferRef.current += message.serverContent.inputTranscription.text;
-                  setInterimTranscript(transcriptionBufferRef.current);
-                  if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
-                  const trimmed = transcriptionBufferRef.current.trim();
-                  if (trimmed.length > 1) {
-                    let timeoutMs = 600;
-                    const lastChar = trimmed.slice(-1);
-                    if (['?', '.', '!'].includes(lastChar)) timeoutMs = 250;
-                    else if (lastChar === ',') timeoutMs = 1200;
-                    // Use ref here
-                    silenceTimerRef.current = setTimeout(() => handleTurnCommitRef.current(), timeoutMs);
+                  const transcribedText = message.serverContent.inputTranscription.text;
+                  console.log("📝 Transcription:", transcribedText);
+                  
+                  // Reject non-English transcriptions (strict filter)
+                  if (containsNonLatin(transcribedText)) {
+                    console.warn('🚫 Rejected non-English transcription:', transcribedText);
+                    return; // Discard this transcription
                   }
+                  
+                  transcriptionBufferRef.current += transcribedText;
+                  setInterimTranscript(transcriptionBufferRef.current);
+                  // Note: Silence detection is handled by audio energy analysis in the visualizer loop
+                  // No need for text-based timing here
                 }
-                // Use ref here
+                
+                // Ignore Gemini's text responses when using OpenAI as AI provider
+                if (message.serverContent?.modelTurn && provider === 'openai') {
+                  console.log("🔇 Ignoring Gemini response (using OpenAI for answers)");
+                  return;
+                  }
+                
                 if (message.serverContent?.turnComplete && transcriptionBufferRef.current.trim().length > 0) handleTurnCommitRef.current();
               },
-              onerror: (e: any) => setError("Live Session Error: " + (e.message || "Connection terminated")),
-              onclose: () => { if (isCapturingRef.current) stopCapturing(); }
+              onerror: (e: any) => {
+                console.error("❌ Gemini Live Error:", e);
+                setError("Live Session Error: " + (e.message || "Connection terminated"));
+              },
+              onclose: () => { 
+                console.warn("⚠️ Gemini Live session closed");
+                sessionRef.current = null;
+                setIsAIReady(false);
+                isAIReadyRef.current = false;
+                
+                if (isCapturingRef.current && transcriptionMode === 'gemini-live') {
+                  setWarning("Transcription session closed. Reconnecting...");
+                  console.log("🔄 Auto-reconnecting Gemini Live...");
+                  
+                  // Attempt to reconnect after a short delay
+                  setTimeout(async () => {
+                    if (isCapturingRef.current && transcriptionMode === 'gemini-live') {
+                      try {
+                        await initializeGeminiLive(provider);
+                        console.log("✅ Gemini Live reconnected successfully");
+                        setWarning(null);
+                      } catch (err) {
+                        console.error("❌ Failed to reconnect:", err);
+                        setError("Failed to reconnect transcription. Please restart the session.");
+                      }
+                    }
+                  }, 2000);
+                }
+              }
             },
             config: {
-              responseModalities: [Modality.AUDIO],
-              speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Zephyr' } } },
+              // Use TEXT modality when OpenAI is the AI provider to save bandwidth
+              responseModalities: provider === 'openai' ? [Modality.TEXT] : [Modality.AUDIO],
+              speechConfig: provider === 'gemini' ? { 
+                voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Zephyr' } },
+                languageCode: 'en-US'
+              } : undefined,
               inputAudioTranscription: {},
-              systemInstruction: "You are an attentive listener in a job interview. You strictly speak and understand ONLY English. If you hear other languages, ignore them or wait for English."
+              systemInstruction: provider === 'openai' 
+                ? "You are a transcription service. ONLY transcribe the audio to English text. Do NOT respond or provide answers. Transcribe everything accurately in English (en-US). Ignore non-English audio."
+                : "You are an attentive listener in a job interview. You ONLY speak and transcribe English (en-US). If you detect non-English audio, completely ignore it and wait for English input. Never respond to or acknowledge non-English content. Transcribe all audio input as English."
             }
           });
-          sessionPromise.then(sess => { sessionRef.current = sess; }).catch(err => { console.error(err); setError("Connection failed"); stopCapturing(); });
+          sessionPromise.then(sess => { 
+            sessionRef.current = sess;
+            console.log("✅ Gemini Live session stored in ref");
+          }).catch(err => { 
+            console.error("❌ Gemini Live connection failed:", err); 
+            setError("Connection failed: " + err.message); 
+            stopCapturing(); 
+          });
       }
 
       processor.onaudioprocess = (e) => {
         const inputData = e.inputBuffer.getChannelData(0);
         if (isCapturingRef.current) {
            const pcm16 = resampleTo16k(inputData, ctx.sampleRate);
-           if (provider === 'gemini') {
-              if (sessionRef.current) try { sessionRef.current.sendRealtimeInput({ media: { data: encode(new Uint8Array(pcm16.buffer)), mimeType: 'audio/pcm;rate=16000' } }); } catch(err) {}
-           } else {
+           if (transcriptionMode === 'gemini-live') {
+              // Send to Gemini Live for transcription (works for both AI providers)
+              // Only send if session is ready to prevent audio loss during connection
+              if (sessionRef.current && isAIReadyRef.current) {
+                try { 
+                  sessionRef.current.sendRealtimeInput({ media: { data: encode(new Uint8Array(pcm16.buffer)), mimeType: 'audio/pcm;rate=16000' } }); 
+                } catch(err) {
+                  console.error("❌ Error sending audio to Gemini:", err);
+                }
+              } else if (!isAIReadyRef.current && !didLogWaitingRef.current) {
+                console.log("⏳ Waiting for Gemini Live connection...");
+                didLogWaitingRef.current = true;
+              }
+           } else if (transcriptionMode === 'whisper') {
               const floatChunk = new Float32Array(pcm16.length);
               for(let i=0; i<pcm16.length; i++) floatChunk[i] = pcm16[i] / 32768.0;
               openAIAudioBufferRef.current.push(floatChunk);
               openAISampleCountRef.current += floatChunk.length;
            }
+           // For Live+OpenAI mode, Web Speech API handles transcription (no audio processing needed)
         }
       };
     } catch (err) { setError((err as Error).message); stopCapturing(); }
@@ -885,42 +1456,233 @@ const App: React.FC = () => {
 
   const clearHistory = () => { setChatHistory([]); transcriptionBufferRef.current = ''; setInterimTranscript(''); };
 
+  // Toggle mini mode
+  const toggleMiniMode = () => {
+    const newMiniMode = !isMiniMode;
+    console.log('Toggling mini mode to:', newMiniMode);
+    setIsMiniMode(newMiniMode);
+    
+    // Notify Electron to resize window
+    try {
+      const { ipcRenderer } = window.require('electron');
+      console.log('Sending IPC message: set-mini-mode', newMiniMode);
+      ipcRenderer.send('set-mini-mode', newMiniMode);
+      console.log('IPC message sent successfully');
+    } catch (e) {
+      console.error('IPC Error:', e);
+      console.log('Not in Electron environment or IPC not available');
+    }
+  };
+
   return (
-    <div className="flex flex-col h-screen max-w-full bg-[#0d0d0d] text-[#ececec] overflow-hidden font-sans selection:bg-blue-600/30">
-      <header className="flex items-center justify-between px-6 py-4 bg-[#0d0d0d] border-b border-[#222]">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 bg-blue-600 rounded-xl flex items-center justify-center shadow-lg shadow-blue-600/20">
-            <Zap className="text-white w-6 h-6" />
+    <div className={`flex flex-col h-screen ${isMiniMode ? 'max-w-[600px]' : 'max-w-full'} bg-[#0d0d0d] text-[#ececec] overflow-hidden font-sans selection:bg-blue-600/30 transition-all duration-300`}>
+      <header className={`flex ${isMiniMode ? 'flex-col gap-2 px-3 py-2 pl-20' : 'items-center justify-between px-6 py-4 pl-20'} bg-[#0d0d0d] border-b border-[#222]`} style={{WebkitAppRegion: 'drag'} as React.CSSProperties}>
+        {/* Row 1: Logo and Title */}
+        <div className="flex items-center justify-between w-full" style={{WebkitAppRegion: 'no-drag'} as React.CSSProperties}>
+          <div className="flex items-center gap-2">
+            <div className={`${isMiniMode ? 'w-7 h-7' : 'w-10 h-10'} bg-blue-600 rounded-lg flex items-center justify-center shadow-lg shadow-blue-600/20`}>
+              <Zap className={`text-white ${isMiniMode ? 'w-4 h-4' : 'w-6 h-6'}`} />
           </div>
-          <div className="hidden sm:block">
-            <h1 className="text-lg font-bold tracking-tight">Interview Copilot</h1>
-            <p className={`text-[10px] font-black uppercase tracking-widest ${isCapturing ? 'text-green-500' : 'text-slate-500'}`}>
-              {isCapturing ? 'Listening (Real-time Mode)' : 'Ready'}
+            <div>
+              <div className="flex items-center gap-2">
+                <h1 className={`${isMiniMode ? 'text-sm' : 'text-lg'} font-bold tracking-tight`}>
+                  Interview Copilot
+                </h1>
+                {/* Connection Status Badge */}
+                {isCapturing && isAIReady && !isMiniMode && (
+                  <div className="flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-green-500/20 border border-green-500/50">
+                    <span className="w-1.5 h-1.5 bg-green-500 rounded-full animate-pulse"></span>
+                    <span className="text-[9px] font-bold text-green-400">
+                      {provider === 'gemini' ? '🤖 GEMINI' : '🧠 OPENAI'}
+                    </span>
+                  </div>
+                )}
+              </div>
+              {!isMiniMode && (
+                <p className={`text-[10px] font-black uppercase tracking-widest ${
+                  isCapturing 
+                    ? (isAIReady ? 'text-green-500' : 'text-yellow-500') 
+                    : 'text-slate-500'
+                }`}>
+                  {isCapturing 
+                    ? (isAIReady 
+                        ? `✓ Listening • ${transcriptionMode === 'gemini-live' ? 'Live' : 'Whisper'}` 
+                        : '⏳ Connecting...'
+                      ) 
+                    : 'Ready to Start'
+                  }
             </p>
+              )}
           </div>
         </div>
-        <div className="flex items-center gap-4">
-           <div className="flex bg-[#1a1a1a] rounded-xl border border-[#2d2d2d] p-1">
-              <button onClick={() => !isCapturing && setProvider('gemini')} className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${provider === 'gemini' ? 'bg-[#2d2d2d] text-white shadow-sm' : 'text-slate-500 hover:text-slate-300'} ${isCapturing ? 'opacity-50 cursor-not-allowed' : ''}`} disabled={isCapturing}>Gemini</button>
-              <button onClick={() => !isCapturing && setProvider('openai')} className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${provider === 'openai' ? 'bg-[#2d2d2d] text-white shadow-sm' : 'text-slate-500 hover:text-slate-300'} ${isCapturing ? 'opacity-50 cursor-not-allowed' : ''}`} disabled={isCapturing}>OpenAI</button>
+          {isMiniMode && (
+            <button 
+              onClick={toggleMiniMode} 
+              className="p-1.5 rounded-lg transition-colors text-orange-400 bg-[#1a1a1a]"
+              title="Exit Mini Mode"
+            >
+              <Maximize2 size={16} />
+            </button>
+          )}
            </div>
-          <div className="flex items-center bg-[#1a1a1a] rounded-xl border border-[#2d2d2d] px-3 py-1.5 gap-3">
-            <button onClick={() => setMicEnabled(!micEnabled)} className={`p-1.5 rounded-lg transition-colors ${micEnabled ? 'text-blue-400' : 'text-slate-600'}`} title={micEnabled ? "Microphone On" : "Microphone Off"}><Mic size={18} /></button>
-            <button onClick={() => setSystemEnabled(!systemEnabled)} className={`p-1.5 rounded-lg transition-colors ${systemEnabled ? 'text-cyan-400' : 'text-slate-600'}`} title={systemEnabled ? "System Audio On" : "System Audio Off"}><Monitor size={18} /></button>
+        
+        {/* Row 2: Controls */}
+        <div className={`flex items-center ${isMiniMode ? 'w-full justify-between gap-1' : 'gap-4'}`} style={{WebkitAppRegion: 'no-drag'} as React.CSSProperties}>
+          {/* Transcription Mode Toggle - Hot-Swappable */}
+          <div className={`flex bg-[#1a1a1a] rounded-lg border border-[#2d2d2d] ${isMiniMode ? 'p-0.5' : 'p-1'}`}>
+            <button 
+              onClick={() => handleTranscriptionModeSwitch('gemini-live')} 
+              className={`${isMiniMode ? 'px-2 py-1 text-[10px]' : 'px-3 py-1.5 text-xs'} rounded-lg font-bold transition-all relative ${
+                transcriptionMode === 'gemini-live' 
+                  ? 'bg-[#2d2d2d] text-white shadow-sm' + (isCapturing ? ' animate-pulse' : '')
+                  : 'text-slate-500 hover:text-slate-300'
+              }`} 
+              title={isCapturing 
+                ? "Live mode active - Click to switch to Whisper (hot-swap)"
+                : "Real-time streaming transcription (word-by-word)"
+              }
+            >
+              {isMiniMode ? '🎤' : '🎤 Live'}
+              {transcriptionMode === 'gemini-live' && isCapturing && (
+                <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 bg-green-500 rounded-full animate-pulse"></span>
+              )}
+            </button>
+            <button 
+              onClick={() => handleTranscriptionModeSwitch('whisper')} 
+              className={`${isMiniMode ? 'px-2 py-1 text-[10px]' : 'px-3 py-1.5 text-xs'} rounded-lg font-bold transition-all relative ${
+                transcriptionMode === 'whisper' 
+                  ? 'bg-[#2d2d2d] text-white shadow-sm' + (isCapturing ? ' animate-pulse' : '')
+                  : 'text-slate-500 hover:text-slate-300'
+              }`} 
+              title={isCapturing
+                ? "Whisper mode active - Click to switch to Live (hot-swap)"
+                : "Batch transcription (more accurate, after sentence completion)"
+              }
+            >
+              {isMiniMode ? '🎙️' : '🎙️ Whisper'}
+              {transcriptionMode === 'whisper' && isCapturing && (
+                <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 bg-orange-500 rounded-full animate-pulse"></span>
+              )}
+            </button>
           </div>
-          <button onClick={isCapturing ? stopCapturing : startCapturing} className={`flex items-center gap-2 px-6 py-2.5 rounded-xl font-bold text-sm transition-all shadow-lg active:scale-95 ${isCapturing ? 'bg-[#222] hover:bg-[#333] text-white' : 'bg-blue-600 hover:bg-blue-500 text-white'}`}>
-            {isCapturing ? <Square size={14} fill="currentColor" /> : <Play size={14} fill="currentColor" />}
-            {isCapturing ? 'End Session' : 'Start Session'}
+          
+          {/* AI Provider Toggle - Hot-Swappable */}
+          <div className={`flex bg-[#1a1a1a] rounded-lg border border-[#2d2d2d] ${isMiniMode ? 'p-0.5' : 'p-1'}`}>
+            <button 
+              onClick={() => handleAIProviderSwitch('gemini')} 
+              className={`${isMiniMode ? 'px-2 py-1 text-[10px]' : 'px-3 py-1.5 text-xs'} rounded-lg font-bold transition-all relative ${
+                provider === 'gemini' 
+                  ? 'bg-[#2d2d2d] text-white shadow-sm' + (isCapturing ? ' animate-pulse' : '')
+                  : 'text-slate-500 hover:text-slate-300'
+              }`}
+              title={isCapturing
+                ? "Gemini AI active - Click to switch to OpenAI (hot-swap)"
+                : "Use Google Gemini 2.0 Flash for AI responses"
+              }
+            >
+              Gemini
+              {provider === 'gemini' && isCapturing && (
+                <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 bg-blue-500 rounded-full animate-pulse"></span>
+              )}
+            </button>
+            <button 
+              onClick={() => handleAIProviderSwitch('openai')} 
+              className={`${isMiniMode ? 'px-2 py-1 text-[10px]' : 'px-3 py-1.5 text-xs'} rounded-lg font-bold transition-all relative ${
+                provider === 'openai' 
+                  ? 'bg-[#2d2d2d] text-white shadow-sm' + (isCapturing ? ' animate-pulse' : '')
+                  : 'text-slate-500 hover:text-slate-300'
+              }`}
+              title={isCapturing
+                ? "OpenAI GPT-4o-mini active - Click to switch to Gemini (hot-swap)"
+                : "Use OpenAI GPT-4o-mini for AI responses"
+              }
+            >
+              OpenAI
+              {provider === 'openai' && isCapturing && (
+                <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 bg-purple-500 rounded-full animate-pulse"></span>
+              )}
+            </button>
+          </div>
+          
+          {/* Stealth Mode Controls */}
+          <div className={`flex items-center bg-[#1a1a1a] rounded-lg border border-[#2d2d2d] ${isMiniMode ? 'px-1.5 py-1 gap-1' : 'px-3 py-1.5 gap-3'}`}>
+            <StealthMode />
+          </div>
+          
+          {/* Mini Mode Toggle - Normal mode only */}
+          {!isMiniMode && (
+            <button 
+              onClick={toggleMiniMode} 
+              className="p-2 rounded-lg transition-colors text-slate-600 hover:text-slate-300"
+              title="Enter Mini Mode"
+            >
+              <Minimize2 size={18} />
+            </button>
+          )}
+          
+          {/* Mic & System Audio - Hot-swappable during session */}
+          <div className={`flex items-center bg-[#1a1a1a] rounded-lg border border-[#2d2d2d] ${isMiniMode ? 'px-1.5 py-1 gap-1' : 'px-3 py-1.5 gap-3'}`}>
+            <button 
+              onClick={() => setMicEnabled(!micEnabled)} 
+              className={`${isMiniMode ? 'p-1' : 'p-1.5'} rounded-lg transition-all relative ${
+                micEnabled 
+                  ? 'text-blue-400' + (isCapturing ? ' animate-pulse' : '')
+                  : 'text-slate-600 hover:text-slate-400'
+              }`} 
+              title={micEnabled ? "Microphone: ON (Click to disable)" : "Microphone: OFF (Click to enable)"}
+            >
+              <Mic size={isMiniMode ? 14 : 18} />
+              {micEnabled && isCapturing && (
+                <span className="absolute -top-0.5 -right-0.5 w-2 h-2 bg-blue-500 rounded-full animate-pulse"></span>
+              )}
+            </button>
+            <button 
+              onClick={() => setSystemEnabled(!systemEnabled)} 
+              className={`${isMiniMode ? 'p-1' : 'p-1.5'} rounded-lg transition-all relative ${
+                systemEnabled 
+                  ? 'text-cyan-400' + (isCapturing ? ' animate-pulse' : '')
+                  : 'text-slate-600 hover:text-slate-400'
+              }`}
+              title={systemEnabled 
+                ? `System Audio: ON - ${hasBlackHole && audioInputMode === 'blackhole' ? 'BlackHole' : 'Screen Sharing'} (Click to disable)`
+                : "System Audio: OFF (Click to enable)"
+              }
+            >
+              <Monitor size={isMiniMode ? 14 : 18} />
+              {systemEnabled && isCapturing && (
+                <span className="absolute -top-0.5 -right-0.5 w-2 h-2 bg-cyan-500 rounded-full animate-pulse"></span>
+              )}
+              {systemEnabled && hasBlackHole && audioInputMode === 'blackhole' && !isMiniMode && !isCapturing && (
+                <span className="absolute -top-1 -right-1 w-2 h-2 bg-green-500 rounded-full border border-[#1a1a1a]"></span>
+              )}
+            </button>
+          </div>
+          
+          {/* Start/Stop Button */}
+          <button onClick={isCapturing ? stopCapturing : startCapturing} className={`flex items-center gap-1.5 ${isMiniMode ? 'px-3 py-1.5 text-xs' : 'px-6 py-2.5 text-sm'} rounded-xl font-bold transition-all shadow-lg active:scale-95 whitespace-nowrap ${isCapturing ? 'bg-[#222] hover:bg-[#333] text-white' : 'bg-blue-600 hover:bg-blue-500 text-white'}`}>
+            {isCapturing ? <Square size={isMiniMode ? 12 : 14} fill="currentColor" /> : <Play size={isMiniMode ? 12 : 14} fill="currentColor" />}
+            {isMiniMode ? (isCapturing ? 'Stop' : 'Start') : (isCapturing ? 'End Session' : 'Start Session')}
           </button>
         </div>
       </header>
 
+      {/* Connection Status Banner */}
+      {isCapturing && !isAIReady && (
+        <div className="bg-gradient-to-r from-yellow-900/40 to-orange-900/40 border-b border-yellow-500/40 px-4 py-2.5 flex items-center gap-3 animate-pulse">
+          <Loader2 className="w-4 h-4 text-yellow-300 animate-spin" />
+          <p className="text-xs font-bold text-yellow-200">
+            ⚠️ Connecting to {provider === 'gemini' ? 'Google Gemini 2.0 Flash' : 'OpenAI GPT-4o-mini'}... 
+            <span className="text-yellow-300/70 ml-1">Your voice will be captured once ready.</span>
+          </p>
+        </div>
+      )}
+
       <div className="flex flex-1 overflow-hidden relative">
-        <aside className="w-[68px] flex flex-col items-center py-6 gap-6 bg-[#0d0d0d] border-r border-[#222]">
-          <NavItem active={activeTab === 'setup'} onClick={() => setActiveTab('setup')} icon={<Settings />} />
-          <NavItem active={activeTab === 'copilot'} onClick={() => setActiveTab('copilot')} icon={<MessageSquare />} />
-          <NavItem active={activeTab === 'history'} onClick={() => setActiveTab('history')} icon={<History />} />
-          <NavItem active={activeTab === 'usage'} onClick={() => setActiveTab('usage')} icon={<PieChart />} />
+        <aside className={`${isMiniMode ? 'w-[48px]' : 'w-[68px]'} flex flex-col items-center ${isMiniMode ? 'py-3 gap-3' : 'py-6 gap-6'} bg-[#0d0d0d] border-r border-[#222]`}>
+          <NavItem active={activeTab === 'setup'} onClick={() => setActiveTab('setup')} icon={<Settings size={isMiniMode ? 16 : 24} />} />
+          <NavItem active={activeTab === 'copilot'} onClick={() => setActiveTab('copilot')} icon={<MessageSquare size={isMiniMode ? 16 : 24} />} />
+          <NavItem active={activeTab === 'history'} onClick={() => setActiveTab('history')} icon={<History size={isMiniMode ? 16 : 24} />} />
+          <NavItem active={activeTab === 'usage'} onClick={() => setActiveTab('usage')} icon={<PieChart size={isMiniMode ? 16 : 24} />} />
         </aside>
 
         <main className="flex-1 flex flex-col bg-[#0d0d0d] relative">
@@ -946,13 +1708,111 @@ const App: React.FC = () => {
                   <h2 className="text-3xl font-bold tracking-tight">Configuration</h2>
                   <p className="text-slate-500 text-sm">Customize your interview assistant.</p>
                 </header>
-                <div className="grid gap-8">
-                  <div className="space-y-3">
-                    <label className="text-xs font-black text-purple-400 uppercase tracking-widest flex items-center gap-2"><Key size={14} /> OpenAI API Key</label>
-                    <input type="password" autoComplete="new-password" className="w-full bg-[#151515] border border-[#2d2d2d] rounded-2xl p-4 text-sm focus:border-purple-500/50 outline-none transition-all placeholder:text-slate-700 font-mono" placeholder="sk-proj-..." value={openAIKey} onChange={(e) => setOpenAIKey(e.target.value)} />
-                    <p className="text-[10px] text-slate-500">Not required for Gemini mode.</p>
+
+                {/* System Audio Source Toggle - Simplified */}
+                <div className="p-6 bg-[#1a1a1a] rounded-2xl border border-[#2d2d2d] space-y-4">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-3">
+                      <div className="w-10 h-10 rounded-xl bg-green-500/20 flex items-center justify-center">
+                        <Monitor size={20} className="text-green-400" />
+                      </div>
+                      <div>
+                        <label className="text-xs font-black text-green-400 uppercase tracking-widest">System Audio Source</label>
+                        <p className="text-[10px] text-slate-500 mt-0.5">
+                          {hasBlackHole 
+                            ? audioInputMode === 'blackhole' ? '🎧 Using BlackHole (No conflicts)' : '🖥️ Using Screen Sharing'
+                            : '⚠️ BlackHole not detected, using screen sharing'
+                          }
+                        </p>
+                      </div>
+                    </div>
+                    {hasBlackHole && (
+                      <button
+                        onClick={() => setAudioInputMode(audioInputMode === 'blackhole' ? 'screenshare' : 'blackhole')}
+                        className={`relative w-14 h-7 rounded-full transition-all ${
+                          audioInputMode === 'blackhole' ? 'bg-green-500' : 'bg-slate-600'
+                        }`}
+                      >
+                        <div className={`absolute top-1 left-1 w-5 h-5 bg-white rounded-full transition-transform ${
+                          audioInputMode === 'blackhole' ? 'translate-x-7' : 'translate-x-0'
+                        }`} />
+                      </button>
+                    )}
+                  </div>
                   </div>
 
+                {/* Screen Invisibility Usage Guide */}
+                <div className="p-6 bg-[#1a1a1a] rounded-2xl border border-[#2d2d2d] space-y-4">
+                  <div className="flex items-center gap-3">
+                    <div className="w-10 h-10 rounded-xl bg-red-500/20 flex items-center justify-center">
+                      <Eye size={20} className="text-red-400" />
+                    </div>
+                    <div>
+                      <label className="text-xs font-black text-red-400 uppercase tracking-widest">🔒 Screen Invisibility Feature</label>
+                      <p className="text-[10px] text-slate-500 mt-0.5">
+                        Hide this app from Zoom/Teams screen sharing
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* How It Works */}
+                  <div className="p-4 bg-blue-500/10 border border-blue-500/30 rounded-lg space-y-3">
+                    <p className="text-xs text-blue-300 font-bold">
+                      💡 How to Use During Interviews:
+                    </p>
+                    <ol className="text-xs text-slate-400 space-y-2 list-decimal list-inside pl-2">
+                      <li><strong className="text-white">Before joining:</strong> Click the <strong className="text-red-300">red eye icon (🔒)</strong> in the top-right corner until it turns <strong className="text-red-300">red and pulses</strong></li>
+                      <li><strong className="text-white">Join meeting:</strong> Start your Zoom/Teams/Meet interview</li>
+                      <li><strong className="text-white">Share screen:</strong> When you share your screen, this app will be <strong className="text-green-300">completely invisible</strong> to the interviewer</li>
+                      <li><strong className="text-white">You can still see it:</strong> The app remains visible on YOUR screen for your use</li>
+                      <li><strong className="text-white">After interview:</strong> Click the icon again to turn it <strong className="text-slate-300">gray</strong> (off)</li>
+                    </ol>
+                  </div>
+
+                  {/* How to Test */}
+                  <div className="p-4 bg-green-500/10 border border-green-500/30 rounded-lg space-y-3">
+                    <p className="text-xs text-green-300 font-bold">
+                      ✅ How to Test Before an Interview:
+                    </p>
+                    <ol className="text-xs text-slate-400 space-y-2 list-decimal list-inside pl-2">
+                      <li><strong className="text-white">Enable invisibility:</strong> Click the red eye icon (🔒) in top-right until it's <strong className="text-red-300">red + pulsing</strong></li>
+                      <li><strong className="text-white">Start a test meeting:</strong> Open Zoom/Teams and start a personal meeting (or use "Share Screen" feature)</li>
+                      <li><strong className="text-white">Share your screen:</strong> Select "Entire Screen" or specific window</li>
+                      <li><strong className="text-white">Check recording preview:</strong> This app should <strong className="text-green-300">NOT appear</strong> in Zoom's preview or recording</li>
+                      <li><strong className="text-white">Done testing:</strong> End meeting and turn off invisibility (click icon to make it gray)</li>
+                    </ol>
+                  </div>
+
+                  {/* Important Notes */}
+                  <div className="p-4 bg-yellow-500/10 border border-yellow-500/30 rounded-lg">
+                    <p className="text-xs text-yellow-300 font-bold mb-2">
+                      ⚠️ Important Notes:
+                    </p>
+                    <ul className="text-xs text-slate-400 space-y-1 list-disc list-inside pl-2">
+                      <li><strong className="text-white">Screenshots blocked:</strong> When ON, you also can't take screenshots of this app (security feature)</li>
+                      <li><strong className="text-white">macOS compatibility:</strong> Works on macOS 10.15-14.x. On macOS 15+, results may vary</li>
+                      <li><strong className="text-white">Default state:</strong> Invisibility is OFF by default, turn it ON only during interviews</li>
+                    </ul>
+                  </div>
+
+                  {/* Quick Toggle Reminder */}
+                  <div className="flex items-center justify-between p-3 bg-[#0d0d0d] rounded-lg border border-[#2d2d2d]">
+                    <div className="flex items-center gap-2">
+                      <div className="w-6 h-6 rounded bg-slate-600 flex items-center justify-center">
+                        <Eye size={12} className="text-slate-400" />
+                      </div>
+                      <span className="text-xs text-slate-400">Gray icon = Visible (OFF)</span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <div className="w-6 h-6 rounded bg-red-500/20 flex items-center justify-center animate-pulse">
+                        <Eye size={12} className="text-red-400" />
+                      </div>
+                      <span className="text-xs text-red-300 font-bold">Red pulsing = Hidden (ON)</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid gap-8">
                   <div className="grid grid-cols-2 gap-4">
                      <div className="p-6 bg-[#1a1a1a] rounded-2xl border border-[#2d2d2d] space-y-4">
                         <div className="flex items-center justify-between">
@@ -1090,7 +1950,15 @@ const App: React.FC = () => {
 
           {activeTab === 'copilot' && (
             <div className="h-full flex flex-col max-w-4xl mx-auto w-full relative">
-              <div ref={scrollRef} className="flex-1 overflow-y-auto p-6 space-y-10 custom-scrollbar pb-52">
+              <div 
+                ref={scrollRef} 
+                className="flex-1 overflow-y-auto p-6 space-y-10 custom-scrollbar pb-52"
+                onScroll={(e) => {
+                  const target = e.currentTarget;
+                  const isAtBottom = target.scrollHeight - target.scrollTop <= target.clientHeight + 50;
+                  userHasScrolledRef.current = !isAtBottom; // If not at bottom, user has scrolled
+                }}
+              >
                 {chatHistory.length === 0 && !isCapturing && (
                   <div className="h-full flex flex-col items-center justify-center space-y-6 opacity-30 select-none scale-100 group">
                     <div className="w-16 h-16 bg-[#1a1a1a] rounded-[24px] border border-[#2d2d2d] flex items-center justify-center shadow-2xl transition-transform group-hover:scale-110">
