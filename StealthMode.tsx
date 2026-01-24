@@ -60,6 +60,31 @@ export function StealthMode({ opacity, onOpacityChange }: { opacity: number, onO
     }
   }, []);
 
+  // Auto-click pin button on app start (performs pin → unpin → pin sequence)
+  useEffect(() => {
+    if (isElectron && !hasDoneFirstPinThisSession) {
+      const ipcRenderer = window.require?.('electron')?.ipcRenderer;
+      if (!ipcRenderer) return;
+      
+      // Small delay to ensure Electron IPC is fully ready
+      const timer = setTimeout(() => {
+        // Execute the first-pin sequence: pin → unpin → pin with 0.3s gaps
+        setHasDoneFirstPinThisSession(true);
+        ipcRenderer.send('set-always-on-top', true);
+        setAlwaysOnTop(true);
+        setTimeout(() => {
+          ipcRenderer.send('set-always-on-top', false);
+          setAlwaysOnTop(false);
+          setTimeout(() => {
+            ipcRenderer.send('set-always-on-top', true);
+            setAlwaysOnTop(true);
+          }, 300);
+        }, 300);
+      }, 100);
+      return () => clearTimeout(timer);
+    }
+  }, [isElectron, hasDoneFirstPinThisSession]);
+
   if (!isElectron) {
     return null; // Don't show in browser
   }

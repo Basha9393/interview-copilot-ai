@@ -5,27 +5,23 @@ const isDev = !app.isPackaged;
 
 const DOCK_PREF_PATH = path.join(app.getPath('userData'), 'dock-pref.json');
 
+// Dock preference: Always default to visible (icon in dock) - never persist
+// This ensures dock icon is always visible on every app launch
 function getDockPref() {
-  try {
-    const raw = fs.readFileSync(DOCK_PREF_PATH, 'utf8');
-    const data = JSON.parse(raw);
-    return { dockHidden: !!data.dockHidden };
-  } catch {
-    return { dockHidden: false };
-  }
+  // Always return default: dock visible (not hidden)
+  return { dockHidden: false };
 }
 
 function setDockPref({ dockHidden }) {
-  try {
-    fs.mkdirSync(path.dirname(DOCK_PREF_PATH), { recursive: true });
-    fs.writeFileSync(DOCK_PREF_PATH, JSON.stringify({ dockHidden }), 'utf8');
-  } catch (e) {
-    console.error('Failed to save dock preference:', e);
-  }
+  // Don't save dock preference - always use default on next launch
+  // This function is kept for compatibility but doesn't persist
 }
 
 let mainWindow;
 let clickThroughEnabled = false;
+let clickThroughBeforeNano = false;
+let nanoBounds = null; // { x, y, width, height } before nano
+let isNanoMode = false;
 
 // Enable Chrome flags for better audio/video support
 app.commandLine.appendSwitch('enable-features', 'WebRtcAllowInputVolumeAdjustment');
@@ -51,6 +47,7 @@ function createWindow() {
     titleBarStyle: 'hiddenInset',
     fullscreenable: false, // Prevents the app from going full-screen
     alwaysOnTop: false, // Start normal, can be toggled
+    minimizable: false, // Use custom nano-minimize button instead (100x100, click to restore)
     webPreferences: {
       nodeIntegration: true, // Enable for IPC
       contextIsolation: false, // Allow IPC communication
@@ -101,10 +98,11 @@ function createWindow() {
     }
   });
   
-  // Cleanup when window is closed
   mainWindow.on('closed', () => {
     console.log('🪟 Main window closed, cleaning up...');
     mainWindow = null;
+    nanoBounds = null;
+    isNanoMode = false;
   });
 }
 
@@ -127,8 +125,7 @@ ipcMain.on('set-always-on-top', (event, enabled) => {
       console.log('📌 Always On Top: DISABLED');
       // Re-apply dock hide so pin/unpin doesn’t bring icon back when "hide dock" is on
       if (process.platform === 'darwin') {
-        if (getDockPref().dockHidden) app.dock.hide();
-        else app.dock.show();
+        app.dock.show();
       }
     }
   }
@@ -140,6 +137,86 @@ ipcMain.on('set-click-through', (event, enabled) => {
     mainWindow.setIgnoreMouseEvents(enabled, { forward: true });
     console.log('Click-through set via IPC:', enabled);
   }
+});
+
+// Nano-minimize: shrink to 100x100; click window to restore
+ipcMain.on('nano-minimize', () => {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (isNanoMode) return;
+  if (mainWindow.isFullScreen()) mainWindow.setFullScreen(false);
+  if (mainWindow.isMaximized()) mainWindow.unmaximize();
+  const b = mainWindow.getBounds();
+  nanoBounds = { x: b.x, y: b.y, width: b.width, height: b.height };
+  mainWindow.setMinimumSize(100, 100);
+  mainWindow.setMaximumSize(100, 100);
+  mainWindow.setSize(100, 100, true);
+  isNanoMode = true;
+  clickThroughBeforeNano = clickThroughEnabled;
+  mainWindow.setIgnoreMouseEvents(false);
+  if (clickThroughEnabled) {
+    clickThroughEnabled = false;
+    mainWindow.webContents.send('click-through-toggled', false);
+  }
+  mainWindow.webContents.send('nano-mode-changed', true);
+  console.log('📐 Nano mode: 100x100 (click window to restore)');
+  
+  // Inject click handler script to catch all clicks when in nano mode
+  mainWindow.webContents.executeJavaScript(`
+    (function() {
+      if (window.__nanoClickHandler) return;
+      window.__nanoClickHandler = function(e) {
+        console.log('🖱️ Nano window clicked', e.type);
+        if (window.require && window.require('electron')) {
+          window.require('electron').ipcRenderer.send('nano-restore');
+        }
+      };
+      document.addEventListener('mousedown', window.__nanoClickHandler, true);
+      document.addEventListener('click', window.__nanoClickHandler, true);
+      document.addEventListener('pointerdown', window.__nanoClickHandler, true);
+      console.log('✅ Nano click handlers injected');
+    })();
+  `).catch(err => console.error('Failed to inject nano click handler:', err));
+});
+
+ipcMain.on('nano-restore', () => {
+  console.log('📐 nano-restore IPC received', { isNanoMode, hasBounds: !!nanoBounds, windowExists: !!mainWindow });
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    console.log('❌ Window not available');
+    return;
+  }
+  if (!isNanoMode) {
+    console.log('❌ Not in nano mode');
+    return;
+  }
+  if (!nanoBounds) {
+    console.log('❌ No saved bounds');
+    return;
+  }
+  console.log('✅ Restoring from nano mode...');
+  mainWindow.setMinimumSize(500, 650);
+  mainWindow.setMaximumSize(10000, 10000);
+  mainWindow.setSize(nanoBounds.width, nanoBounds.height, true);
+  mainWindow.setPosition(nanoBounds.x, nanoBounds.y);
+  isNanoMode = false;
+  nanoBounds = null;
+  clickThroughEnabled = clickThroughBeforeNano;
+  mainWindow.setIgnoreMouseEvents(clickThroughEnabled, { forward: true });
+  if (clickThroughEnabled) mainWindow.webContents.send('click-through-toggled', true);
+  mainWindow.webContents.send('nano-mode-changed', false);
+  console.log('📐 Nano restore: previous size restored');
+  
+  // Remove injected click handlers
+  mainWindow.webContents.executeJavaScript(`
+    (function() {
+      if (window.__nanoClickHandler) {
+        document.removeEventListener('mousedown', window.__nanoClickHandler, true);
+        document.removeEventListener('click', window.__nanoClickHandler, true);
+        document.removeEventListener('pointerdown', window.__nanoClickHandler, true);
+        window.__nanoClickHandler = null;
+        console.log('✅ Nano click handlers removed');
+      }
+    })();
+  `).catch(err => console.error('Failed to remove nano click handler:', err));
 });
 
 // Mini mode handler - resize window
@@ -194,11 +271,11 @@ ipcMain.handle('get-dock-preference', () => {
 
 ipcMain.on('set-dock-visible', (event, visible) => {
   if (process.platform !== 'darwin') return;
-  const dockHidden = !visible;
-  setDockPref({ dockHidden });
-  if (dockHidden) {
+  // Toggle dock visibility during session (but always reset to visible on next launch)
+  // Don't persist preference - always default to visible
+  if (!visible) {
     app.dock.hide();
-    console.log('🚢 Dock: HIDDEN (icon removed from dock)');
+    console.log('🚢 Dock: HIDDEN (icon removed from dock - will reset to visible on next launch)');
   } else {
     app.dock.show();
     console.log('🚢 Dock: VISIBLE (icon shown in dock)');
@@ -229,16 +306,10 @@ ipcMain.on('set-screen-invisible', (event, enabled) => {
 app.whenReady().then(() => {
   createWindow();
 
-  // Apply dock preference (macOS) at launch: show or hide icon
+  // Always show dock icon on launch (default state - never persist)
   if (process.platform === 'darwin') {
-    const { dockHidden } = getDockPref();
-    if (dockHidden) {
-      app.dock.hide();
-      console.log('🚢 Dock: HIDDEN on launch (saved preference)');
-    } else {
-      app.dock.show();
-      console.log('🚢 Dock: VISIBLE on launch (default / saved preference)');
-    }
+    app.dock.show();
+    console.log('🚢 Dock: VISIBLE on launch (default - icon always in dock)');
   }
 
   // Register global shortcut for click-through toggle (Shift+C)

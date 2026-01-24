@@ -31,6 +31,7 @@ import {
   Send,
   Keyboard,
   RotateCcw,
+  Minimize,
   Minimize2,
   Maximize2,
   Eye
@@ -200,6 +201,7 @@ const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'setup' | 'copilot' | 'history' | 'usage'>('copilot');
   const [manualInput, setManualInput] = useState('');
   const [isMiniMode, setIsMiniMode] = useState(false);
+  const [isNanoMode, setIsNanoMode] = useState(false);
   const [sidebarHovered, setSidebarHovered] = useState(false);
   const [backgroundOpacity, setBackgroundOpacity] = useState(100);
   
@@ -1458,6 +1460,58 @@ const App: React.FC = () => {
 
   const clearHistory = () => { setChatHistory([]); transcriptionBufferRef.current = ''; setInterimTranscript(''); };
 
+  useEffect(() => {
+    try {
+      const ipc = (window as any).require?.('electron')?.ipcRenderer;
+      if (!ipc) return;
+      const onNano = (_: any, nano: boolean) => setIsNanoMode(nano);
+      ipc.on('nano-mode-changed', onNano);
+      return () => { ipc.removeListener('nano-mode-changed', onNano); };
+    } catch { /* not Electron */ }
+  }, []);
+
+  useEffect(() => {
+    if (!isNanoMode) return;
+    const restore = (e?: Event) => {
+      console.log('🖱️ Nano restore triggered', e?.type);
+      try { 
+        (window as any).require('electron').ipcRenderer.send('nano-restore');
+        console.log('✅ nano-restore IPC sent');
+      } catch (err) { 
+        console.error('❌ nano-restore IPC failed:', err);
+      }
+    };
+    // Try multiple event types
+    document.addEventListener('mousedown', restore, true);
+    document.addEventListener('mouseup', restore, true);
+    document.addEventListener('click', restore, true);
+    document.addEventListener('pointerdown', restore, true);
+    document.addEventListener('pointerup', restore, true);
+    return () => {
+      document.removeEventListener('mousedown', restore, true);
+      document.removeEventListener('mouseup', restore, true);
+      document.removeEventListener('click', restore, true);
+      document.removeEventListener('pointerdown', restore, true);
+      document.removeEventListener('pointerup', restore, true);
+    };
+  }, [isNanoMode]);
+
+  const handleNanoMinimize = () => {
+    try {
+      (window as any).require('electron').ipcRenderer.send('nano-minimize');
+    } catch {}
+  };
+
+  const handleNanoRestore = () => {
+    console.log('🖱️ handleNanoRestore called');
+    try {
+      (window as any).require('electron').ipcRenderer.send('nano-restore');
+      console.log('✅ handleNanoRestore IPC sent');
+    } catch (err) {
+      console.error('❌ handleNanoRestore IPC failed:', err);
+    }
+  };
+
   // Toggle mini mode
   const toggleMiniMode = () => {
     const newMiniMode = !isMiniMode;
@@ -1479,17 +1533,46 @@ const App: React.FC = () => {
 
   return (
     <div 
-      className={`flex flex-col h-screen ${isMiniMode ? 'max-w-[600px]' : 'max-w-full'} text-[#ececec] overflow-hidden font-sans selection:bg-blue-600/30 transition-all duration-300`}
+      className={`relative flex flex-col h-screen ${isMiniMode ? 'max-w-[600px]' : 'max-w-full'} text-[#ececec] overflow-hidden font-sans selection:bg-blue-600/30 transition-all duration-300`}
       style={{ 
         backgroundColor: `hsla(0, 0%, 5%, ${backgroundOpacity / 100})`,
         '--main-bg-opacity': `${backgroundOpacity / 100}` 
       } as React.CSSProperties}
     >
+      {isNanoMode && (
+        <div
+          role="button"
+          tabIndex={0}
+          onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); handleNanoRestore(); }}
+          onMouseUp={(e) => { e.preventDefault(); e.stopPropagation(); handleNanoRestore(); }}
+          onClick={(e) => { e.preventDefault(); e.stopPropagation(); handleNanoRestore(); }}
+          onPointerDown={(e) => { e.preventDefault(); e.stopPropagation(); handleNanoRestore(); }}
+          onPointerUp={(e) => { e.preventDefault(); e.stopPropagation(); handleNanoRestore(); }}
+          onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); handleNanoRestore(); } }}
+          className="fixed inset-0 z-[99999] w-screen h-screen flex items-center justify-center bg-[#0d0d0d] border border-[#222] cursor-pointer focus:outline-none focus:ring-2 focus:ring-blue-500/50"
+          style={{ 
+            WebkitAppRegion: 'no-drag', 
+            touchAction: 'manipulation', 
+            pointerEvents: 'auto',
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            width: '100vw',
+            height: '100vh'
+          } as React.CSSProperties}
+        >
+          <div className="flex flex-col items-center gap-1 text-slate-400 text-[10px] pointer-events-none">
+            <Zap className="w-6 h-6 text-blue-500" />
+            <span>Click to restore</span>
+          </div>
+        </div>
+      )}
       <header 
         className={`flex ${isMiniMode ? 'flex-col gap-2 px-3 py-2 pl-4' : 'items-center justify-between px-6 py-4 pl-20'} border-b border-[#222]`} 
         style={{ 
           backgroundColor: `hsla(0, 0%, 5%, ${Math.min(backgroundOpacity / 100 + 0.1, 1)})`,
-          WebkitAppRegion: 'drag' 
+          WebkitAppRegion: isNanoMode ? 'no-drag' : 'drag'
         } as React.CSSProperties}
       >
         {/* Row 1: Logo, Title (draggable), and (mini only) Start + Audio + Expand (no-drag) */}
@@ -1648,6 +1731,17 @@ const App: React.FC = () => {
             <StealthMode opacity={backgroundOpacity} onOpacityChange={setBackgroundOpacity} />
           </div>
           
+          {/* Nano-minimize: shrink to 100x100; click window to restore */}
+          {!isNanoMode && typeof (window as any).require !== 'undefined' && (
+            <button 
+              onClick={handleNanoMinimize}
+              className="p-2 rounded-lg transition-colors text-slate-600 hover:text-slate-300"
+              title="Nano (100×100) – click window to restore"
+              style={{WebkitAppRegion: 'no-drag'} as React.CSSProperties}
+            >
+              <Minimize size={18} />
+            </button>
+          )}
           {/* Mini Mode Toggle - Normal mode only */}
           {!isMiniMode && (
             <button 
