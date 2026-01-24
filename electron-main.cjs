@@ -4,7 +4,6 @@ const isDev = !app.isPackaged;
 
 let mainWindow;
 let clickThroughEnabled = false;
-let currentOpacity = 1.0; // Track current opacity value
 
 // Enable Chrome flags for better audio/video support
 app.commandLine.appendSwitch('enable-features', 'WebRtcAllowInputVolumeAdjustment');
@@ -24,10 +23,11 @@ function createWindow() {
     height: 900,
     minWidth: 500,
     minHeight: 650,
-    backgroundColor: '#0d0d0d',
-    transparent: false, // Start opaque, can be toggled
+    transparent: true, // Required for opacity to work correctly
+    hasShadow: false, // Prevents shadow artifacts with transparency
     frame: true,
     titleBarStyle: 'hiddenInset',
+    fullscreenable: false, // Prevents the app from going full-screen
     alwaysOnTop: false, // Start normal, can be toggled
     webPreferences: {
       nodeIntegration: true, // Enable for IPC
@@ -79,30 +79,6 @@ function createWindow() {
     }
   });
   
-  // Handle fullscreen changes to restore native opacity
-  mainWindow.on('enter-full-screen', () => {
-    console.log('🖥️ Entered fullscreen mode - opacity will use CSS');
-    // Apply current opacity via CSS (native setOpacity doesn't work in fullscreen)
-    mainWindow.webContents.executeJavaScript(`
-      document.body.style.opacity = ${currentOpacity};
-      document.body.style.transition = 'opacity 0.2s ease';
-    `).catch(err => console.error('Failed to set CSS opacity on fullscreen enter:', err));
-    console.log(`🎨 CSS opacity applied on fullscreen enter: ${currentOpacity}`);
-  });
-
-  mainWindow.on('leave-full-screen', () => {
-    console.log('🖥️ Exited fullscreen mode - restoring native opacity');
-    // Restore native opacity using stored value
-    if (mainWindow) {
-      mainWindow.setOpacity(currentOpacity);
-      // Clear CSS opacity
-      mainWindow.webContents.executeJavaScript(`
-        document.body.style.opacity = '';
-      `).catch(() => {});
-      console.log(`🎨 Native opacity restored: ${currentOpacity}`);
-    }
-  });
-
   // Cleanup when window is closed
   mainWindow.on('closed', () => {
     console.log('🪟 Main window closed, cleaning up...');
@@ -113,37 +89,19 @@ function createWindow() {
 // IPC handlers for transparency controls
 ipcMain.on('set-opacity', (event, opacity) => {
   if (mainWindow) {
-    currentOpacity = opacity; // Store current opacity value
-    // Check if window is in fullscreen mode
-    if (mainWindow.isFullScreen()) {
-      // In fullscreen mode, setOpacity() doesn't work reliably on macOS
-      // Use CSS opacity via webContents instead
-      mainWindow.webContents.executeJavaScript(`
-        document.body.style.opacity = ${opacity};
-        document.body.style.transition = 'opacity 0.2s ease';
-      `).catch(err => console.error('Failed to set CSS opacity:', err));
-      console.log(`🎨 Opacity set via CSS (fullscreen mode): ${opacity}`);
-    } else {
-      // Normal mode: use native setOpacity
-      mainWindow.setOpacity(opacity);
-      console.log(`🎨 Opacity set via native API: ${opacity}`);
-    }
+    mainWindow.setOpacity(opacity);
   }
 });
 
 ipcMain.on('set-always-on-top', (event, enabled) => {
   if (mainWindow) {
     if (enabled) {
-      // Use 'screen-saver' level on macOS to stay above fullscreen apps
-      // This is the highest level that works above fullscreen applications
-      if (process.platform === 'darwin') {
-        mainWindow.setAlwaysOnTop(true, 'screen-saver', 1);
-      } else {
-        mainWindow.setAlwaysOnTop(true, 'floating');
-      }
-      console.log('📌 Always On Top: ENABLED (screen-saver level)');
+      mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+      mainWindow.setAlwaysOnTop(true, 'floating');
+      console.log('📌 Always On Top: ENABLED (Visible on Full Screen)');
     } else {
       mainWindow.setAlwaysOnTop(false);
+      mainWindow.setVisibleOnAllWorkspaces(false);
       console.log('📌 Always On Top: DISABLED');
     }
   }

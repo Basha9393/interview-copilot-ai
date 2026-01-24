@@ -7,9 +7,8 @@ declare global {
   }
 }
 
-export function StealthMode() {
+export function StealthMode({ opacity, onOpacityChange }: { opacity: number, onOpacityChange: (value: number) => void }) {
   const [isElectron, setIsElectron] = useState(false);
-  const [opacity, setOpacity] = useState(100);
   const [alwaysOnTop, setAlwaysOnTop] = useState(false);
   const [clickThrough, setClickThrough] = useState(false);
   const [screenInvisible, setScreenInvisible] = useState(false);
@@ -48,11 +47,7 @@ export function StealthMode() {
   }
 
   const handleOpacityChange = (value: number) => {
-    setOpacity(value);
-    const ipcRenderer = window.require?.('electron')?.ipcRenderer;
-    if (ipcRenderer) {
-      ipcRenderer.send('set-opacity', value / 100);
-    }
+    onOpacityChange(value);
   };
 
   const handleAlwaysOnTop = () => {

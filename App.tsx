@@ -200,6 +200,7 @@ const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'setup' | 'copilot' | 'history' | 'usage'>('copilot');
   const [manualInput, setManualInput] = useState('');
   const [isMiniMode, setIsMiniMode] = useState(false);
+  const [backgroundOpacity, setBackgroundOpacity] = useState(100);
   
   // Updated Context State
   const [context, setContext] = useState<CopilotContext>({ 
@@ -217,7 +218,7 @@ const App: React.FC = () => {
   const [warning, setWarning] = useState<string | null>(null);
 
   // Settings
-  const [micEnabled, setMicEnabled] = useState(false);
+  const [micEnabled, setMicEnabled] = useState(true);
   const [systemEnabled, setSystemEnabled] = useState(true);
   const [audioInputMode, setAudioInputMode] = useState<'mic' | 'blackhole' | 'screenshare'>('blackhole');
   const [availableAudioDevices, setAvailableAudioDevices] = useState<MediaDeviceInfo[]>([]);
@@ -1475,8 +1476,20 @@ const App: React.FC = () => {
   };
 
   return (
-    <div className={`flex flex-col h-screen ${isMiniMode ? 'max-w-[600px]' : 'max-w-full'} bg-[#0d0d0d] text-[#ececec] overflow-hidden font-sans selection:bg-blue-600/30 transition-all duration-300`}>
-      <header className={`flex ${isMiniMode ? 'flex-col gap-2 px-3 py-2 pl-20' : 'items-center justify-between px-6 py-4 pl-20'} bg-[#0d0d0d] border-b border-[#222]`} style={{WebkitAppRegion: 'drag'} as React.CSSProperties}>
+    <div 
+      className={`flex flex-col h-screen ${isMiniMode ? 'max-w-[600px]' : 'max-w-full'} text-[#ececec] overflow-hidden font-sans selection:bg-blue-600/30 transition-all duration-300`}
+      style={{ 
+        backgroundColor: `hsla(0, 0%, 5%, ${backgroundOpacity / 100})`,
+        '--main-bg-opacity': `${backgroundOpacity / 100}` 
+      } as React.CSSProperties}
+    >
+      <header 
+        className={`flex ${isMiniMode ? 'flex-col gap-2 px-3 py-2 pl-20' : 'items-center justify-between px-6 py-4 pl-20'} border-b border-[#222]`} 
+        style={{ 
+          backgroundColor: `hsla(0, 0%, 5%, ${Math.min(backgroundOpacity / 100 + 0.1, 1)})`,
+          WebkitAppRegion: 'drag' 
+        } as React.CSSProperties}
+      >
         {/* Row 1: Logo and Title */}
         <div className="flex items-center justify-between w-full" style={{WebkitAppRegion: 'no-drag'} as React.CSSProperties}>
           <div className="flex items-center gap-2">
@@ -1606,7 +1619,7 @@ const App: React.FC = () => {
           
           {/* Stealth Mode Controls */}
           <div className={`flex items-center bg-[#1a1a1a] rounded-lg border border-[#2d2d2d] ${isMiniMode ? 'px-1.5 py-1 gap-1' : 'px-3 py-1.5 gap-3'}`}>
-            <StealthMode />
+            <StealthMode opacity={backgroundOpacity} onOpacityChange={setBackgroundOpacity} />
           </div>
           
           {/* Mini Mode Toggle - Normal mode only */}
@@ -1678,14 +1691,20 @@ const App: React.FC = () => {
       )}
 
       <div className="flex flex-1 overflow-hidden relative">
-        <aside className={`${isMiniMode ? 'w-[48px]' : 'w-[68px]'} flex flex-col items-center ${isMiniMode ? 'py-3 gap-3' : 'py-6 gap-6'} bg-[#0d0d0d] border-r border-[#222]`}>
+        <aside 
+          className={`${isMiniMode ? 'w-[48px]' : 'w-[68px]'} flex flex-col items-center ${isMiniMode ? 'py-3 gap-3' : 'py-6 gap-6'} border-r border-[#222]`}
+          style={{ backgroundColor: `hsla(0, 0%, 5%, ${backgroundOpacity / 100})` }}
+        >
           <NavItem active={activeTab === 'setup'} onClick={() => setActiveTab('setup')} icon={<Settings size={isMiniMode ? 16 : 24} />} />
           <NavItem active={activeTab === 'copilot'} onClick={() => setActiveTab('copilot')} icon={<MessageSquare size={isMiniMode ? 16 : 24} />} />
           <NavItem active={activeTab === 'history'} onClick={() => setActiveTab('history')} icon={<History size={isMiniMode ? 16 : 24} />} />
           <NavItem active={activeTab === 'usage'} onClick={() => setActiveTab('usage')} icon={<PieChart size={isMiniMode ? 16 : 24} />} />
         </aside>
 
-        <main className="flex-1 flex flex-col bg-[#0d0d0d] relative">
+        <main 
+          className="flex-1 flex flex-col relative"
+          style={{ backgroundColor: `hsla(0, 0%, 5%, ${backgroundOpacity / 100})` }}
+        >
           {error && (
             <div className="absolute top-4 left-1/2 -translate-x-1/2 z-[100] bg-red-500/10 border border-red-500/20 px-5 py-2 rounded-full backdrop-blur-xl flex items-center gap-3 animate-in slide-in-from-top-4 duration-300 shadow-xl">
               <AlertCircle size={14} className="text-red-400" />
