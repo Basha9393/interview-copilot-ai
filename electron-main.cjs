@@ -1,6 +1,28 @@
 const { app, BrowserWindow, systemPreferences, ipcMain, globalShortcut } = require('electron');
 const path = require('path');
+const fs = require('fs');
 const isDev = !app.isPackaged;
+
+const DOCK_PREF_PATH = path.join(app.getPath('userData'), 'dock-pref.json');
+
+function getDockPref() {
+  try {
+    const raw = fs.readFileSync(DOCK_PREF_PATH, 'utf8');
+    const data = JSON.parse(raw);
+    return { dockHidden: !!data.dockHidden };
+  } catch {
+    return { dockHidden: false };
+  }
+}
+
+function setDockPref({ dockHidden }) {
+  try {
+    fs.mkdirSync(path.dirname(DOCK_PREF_PATH), { recursive: true });
+    fs.writeFileSync(DOCK_PREF_PATH, JSON.stringify({ dockHidden }), 'utf8');
+  } catch (e) {
+    console.error('Failed to save dock preference:', e);
+  }
+}
 
 let mainWindow;
 let clickThroughEnabled = false;
@@ -103,6 +125,11 @@ ipcMain.on('set-always-on-top', (event, enabled) => {
       mainWindow.setAlwaysOnTop(false);
       mainWindow.setVisibleOnAllWorkspaces(false);
       console.log('📌 Always On Top: DISABLED');
+      // Re-apply dock hide so pin/unpin doesn’t bring icon back when "hide dock" is on
+      if (process.platform === 'darwin') {
+        if (getDockPref().dockHidden) app.dock.hide();
+        else app.dock.show();
+      }
     }
   }
 });
@@ -157,6 +184,30 @@ ipcMain.on('set-mini-mode', (event, enabled) => {
   }
 });
 
+// Dock visibility (macOS) - permanently hide/show icon; independent of pin state
+ipcMain.handle('get-dock-supported', () => process.platform === 'darwin');
+
+ipcMain.handle('get-dock-preference', () => {
+  const { dockHidden } = getDockPref();
+  return { dockHidden, dockVisible: !dockHidden };
+});
+
+ipcMain.on('set-dock-visible', (event, visible) => {
+  if (process.platform !== 'darwin') return;
+  const dockHidden = !visible;
+  setDockPref({ dockHidden });
+  if (dockHidden) {
+    app.dock.hide();
+    console.log('🚢 Dock: HIDDEN (icon removed from dock)');
+  } else {
+    app.dock.show();
+    console.log('🚢 Dock: VISIBLE (icon shown in dock)');
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('dock-visibility-changed', visible);
+  }
+});
+
 // Screen Invisibility handler - hide from screen capture/sharing
 // Uses setContentProtection to block window from appearing in screen sharing
 ipcMain.on('set-screen-invisible', (event, enabled) => {
@@ -177,6 +228,18 @@ ipcMain.on('set-screen-invisible', (event, enabled) => {
 // App lifecycle
 app.whenReady().then(() => {
   createWindow();
+
+  // Apply dock preference (macOS) at launch: show or hide icon
+  if (process.platform === 'darwin') {
+    const { dockHidden } = getDockPref();
+    if (dockHidden) {
+      app.dock.hide();
+      console.log('🚢 Dock: HIDDEN on launch (saved preference)');
+    } else {
+      app.dock.show();
+      console.log('🚢 Dock: VISIBLE on launch (default / saved preference)');
+    }
+  }
 
   // Register global shortcut for click-through toggle (Shift+C)
   const ret = globalShortcut.register('Shift+C', () => {

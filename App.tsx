@@ -200,6 +200,7 @@ const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'setup' | 'copilot' | 'history' | 'usage'>('copilot');
   const [manualInput, setManualInput] = useState('');
   const [isMiniMode, setIsMiniMode] = useState(false);
+  const [sidebarHovered, setSidebarHovered] = useState(false);
   const [backgroundOpacity, setBackgroundOpacity] = useState(100);
   
   // Updated Context State
@@ -1462,6 +1463,7 @@ const App: React.FC = () => {
     const newMiniMode = !isMiniMode;
     console.log('Toggling mini mode to:', newMiniMode);
     setIsMiniMode(newMiniMode);
+    if (!newMiniMode) setSidebarHovered(false);
     
     // Notify Electron to resize window
     try {
@@ -1484,19 +1486,19 @@ const App: React.FC = () => {
       } as React.CSSProperties}
     >
       <header 
-        className={`flex ${isMiniMode ? 'flex-col gap-2 px-3 py-2 pl-20' : 'items-center justify-between px-6 py-4 pl-20'} border-b border-[#222]`} 
+        className={`flex ${isMiniMode ? 'flex-col gap-2 px-3 py-2 pl-4' : 'items-center justify-between px-6 py-4 pl-20'} border-b border-[#222]`} 
         style={{ 
           backgroundColor: `hsla(0, 0%, 5%, ${Math.min(backgroundOpacity / 100 + 0.1, 1)})`,
           WebkitAppRegion: 'drag' 
         } as React.CSSProperties}
       >
-        {/* Row 1: Logo and Title */}
-        <div className="flex items-center justify-between w-full" style={{WebkitAppRegion: 'no-drag'} as React.CSSProperties}>
-          <div className="flex items-center gap-2">
-            <div className={`${isMiniMode ? 'w-7 h-7' : 'w-10 h-10'} bg-blue-600 rounded-lg flex items-center justify-center shadow-lg shadow-blue-600/20`}>
+        {/* Row 1: Logo, Title (draggable), and (mini only) Start + Audio + Expand (no-drag) */}
+        <div className="flex items-center justify-between w-full">
+          <div className="flex items-center gap-2 flex-1 min-w-0 ml-[72px]">
+            <div className={`${isMiniMode ? 'w-7 h-7' : 'w-10 h-10'} bg-blue-600 rounded-lg flex items-center justify-center shadow-lg shadow-blue-600/20 flex-shrink-0`}>
               <Zap className={`text-white ${isMiniMode ? 'w-4 h-4' : 'w-6 h-6'}`} />
-          </div>
-            <div>
+            </div>
+            <div className={`min-w-0 ${isMiniMode ? 'ml-1' : 'ml-4'}`}>
               <div className="flex items-center gap-2">
                 <h1 className={`${isMiniMode ? 'text-sm' : 'text-lg'} font-bold tracking-tight`}>
                   Interview Copilot
@@ -1524,25 +1526,49 @@ const App: React.FC = () => {
                       ) 
                     : 'Ready to Start'
                   }
-            </p>
+                </p>
               )}
+            </div>
           </div>
-        </div>
+          {/* Mini mode: Start + Audio + Expand on top row - no-drag so buttons stay clickable */}
           {isMiniMode && (
-            <button 
-              onClick={toggleMiniMode} 
-              className="p-1.5 rounded-lg transition-colors text-orange-400 bg-[#1a1a1a]"
-              title="Exit Mini Mode"
-            >
-              <Maximize2 size={16} />
-            </button>
+            <div className="flex items-center gap-1 flex-shrink-0" style={{WebkitAppRegion: 'no-drag'} as React.CSSProperties}>
+              <button 
+                onClick={() => setMicEnabled(!micEnabled)} 
+                className="p-1 rounded-lg transition-all text-[#1a1a1a] bg-[#2d2d2d] hover:bg-[#3d3d3d]"
+                title={micEnabled ? "Microphone: ON" : "Microphone: OFF"}
+              >
+                <Mic size={14} className={micEnabled ? 'text-blue-400' : 'text-slate-500'} />
+              </button>
+              <button 
+                onClick={() => setSystemEnabled(!systemEnabled)} 
+                className="p-1 rounded-lg transition-all text-[#1a1a1a] bg-[#2d2d2d] hover:bg-[#3d3d3d]"
+                title={systemEnabled ? "System Audio: ON" : "System Audio: OFF"}
+              >
+                <Monitor size={14} className={systemEnabled ? 'text-cyan-400' : 'text-slate-500'} />
+              </button>
+              <button 
+                onClick={isCapturing ? stopCapturing : startCapturing} 
+                className={`flex items-center gap-1 px-2 py-1 text-[10px] rounded-lg font-bold transition-all ${isCapturing ? 'bg-[#222] text-white' : 'bg-blue-600 hover:bg-blue-500 text-white'}`}
+              >
+                {isCapturing ? <Square size={10} fill="currentColor" /> : <Play size={10} fill="currentColor" />}
+                {isCapturing ? 'Stop' : 'Start'}
+              </button>
+              <button 
+                onClick={toggleMiniMode} 
+                className="p-1.5 rounded-lg transition-colors text-orange-400 bg-[#1a1a1a] hover:bg-[#2d2d2d]"
+                title="Exit Mini Mode"
+              >
+                <Maximize2 size={16} />
+              </button>
+            </div>
           )}
-           </div>
+        </div>
         
-        {/* Row 2: Controls */}
-        <div className={`flex items-center ${isMiniMode ? 'w-full justify-between gap-1' : 'gap-4'}`} style={{WebkitAppRegion: 'no-drag'} as React.CSSProperties}>
+        {/* Row 2: Controls - no-drag on each group so gaps/empty space stay draggable */}
+        <div className={`flex items-center ${isMiniMode ? 'w-full justify-between gap-1' : 'gap-4'}`}>
           {/* Transcription Mode Toggle - Hot-Swappable */}
-          <div className={`flex bg-[#1a1a1a] rounded-lg border border-[#2d2d2d] ${isMiniMode ? 'p-0.5' : 'p-1'}`}>
+          <div className={`flex bg-[#1a1a1a] rounded-lg border border-[#2d2d2d] ${isMiniMode ? 'p-0.5' : 'p-1'}`} style={{WebkitAppRegion: 'no-drag'} as React.CSSProperties}>
             <button 
               onClick={() => handleTranscriptionModeSwitch('gemini-live')} 
               className={`${isMiniMode ? 'px-2 py-1 text-[10px]' : 'px-3 py-1.5 text-xs'} rounded-lg font-bold transition-all relative ${
@@ -1580,7 +1606,7 @@ const App: React.FC = () => {
           </div>
           
           {/* AI Provider Toggle - Hot-Swappable */}
-          <div className={`flex bg-[#1a1a1a] rounded-lg border border-[#2d2d2d] ${isMiniMode ? 'p-0.5' : 'p-1'}`}>
+          <div className={`flex bg-[#1a1a1a] rounded-lg border border-[#2d2d2d] ${isMiniMode ? 'p-0.5' : 'p-1'}`} style={{WebkitAppRegion: 'no-drag'} as React.CSSProperties}>
             <button 
               onClick={() => handleAIProviderSwitch('gemini')} 
               className={`${isMiniMode ? 'px-2 py-1 text-[10px]' : 'px-3 py-1.5 text-xs'} rounded-lg font-bold transition-all relative ${
@@ -1618,7 +1644,7 @@ const App: React.FC = () => {
           </div>
           
           {/* Stealth Mode Controls */}
-          <div className={`flex items-center bg-[#1a1a1a] rounded-lg border border-[#2d2d2d] ${isMiniMode ? 'px-1.5 py-1 gap-1' : 'px-3 py-1.5 gap-3'}`}>
+          <div className={`flex items-center bg-[#1a1a1a] rounded-lg border border-[#2d2d2d] ${isMiniMode ? 'px-1.5 py-1 gap-1' : 'px-3 py-1.5 gap-3'}`} style={{WebkitAppRegion: 'no-drag'} as React.CSSProperties}>
             <StealthMode opacity={backgroundOpacity} onOpacityChange={setBackgroundOpacity} />
           </div>
           
@@ -1628,54 +1654,59 @@ const App: React.FC = () => {
               onClick={toggleMiniMode} 
               className="p-2 rounded-lg transition-colors text-slate-600 hover:text-slate-300"
               title="Enter Mini Mode"
+              style={{WebkitAppRegion: 'no-drag'} as React.CSSProperties}
             >
               <Minimize2 size={18} />
             </button>
           )}
           
-          {/* Mic & System Audio - Hot-swappable during session */}
-          <div className={`flex items-center bg-[#1a1a1a] rounded-lg border border-[#2d2d2d] ${isMiniMode ? 'px-1.5 py-1 gap-1' : 'px-3 py-1.5 gap-3'}`}>
-            <button 
-              onClick={() => setMicEnabled(!micEnabled)} 
-              className={`${isMiniMode ? 'p-1' : 'p-1.5'} rounded-lg transition-all relative ${
-                micEnabled 
-                  ? 'text-blue-400' + (isCapturing ? ' animate-pulse' : '')
-                  : 'text-slate-600 hover:text-slate-400'
-              }`} 
-              title={micEnabled ? "Microphone: ON (Click to disable)" : "Microphone: OFF (Click to enable)"}
-            >
-              <Mic size={isMiniMode ? 14 : 18} />
-              {micEnabled && isCapturing && (
-                <span className="absolute -top-0.5 -right-0.5 w-2 h-2 bg-blue-500 rounded-full animate-pulse"></span>
-              )}
-            </button>
-            <button 
-              onClick={() => setSystemEnabled(!systemEnabled)} 
-              className={`${isMiniMode ? 'p-1' : 'p-1.5'} rounded-lg transition-all relative ${
-                systemEnabled 
-                  ? 'text-cyan-400' + (isCapturing ? ' animate-pulse' : '')
-                  : 'text-slate-600 hover:text-slate-400'
-              }`}
-              title={systemEnabled 
-                ? `System Audio: ON - ${hasBlackHole && audioInputMode === 'blackhole' ? 'BlackHole' : 'Screen Sharing'} (Click to disable)`
-                : "System Audio: OFF (Click to enable)"
-              }
-            >
-              <Monitor size={isMiniMode ? 14 : 18} />
-              {systemEnabled && isCapturing && (
-                <span className="absolute -top-0.5 -right-0.5 w-2 h-2 bg-cyan-500 rounded-full animate-pulse"></span>
-              )}
-              {systemEnabled && hasBlackHole && audioInputMode === 'blackhole' && !isMiniMode && !isCapturing && (
-                <span className="absolute -top-1 -right-1 w-2 h-2 bg-green-500 rounded-full border border-[#1a1a1a]"></span>
-              )}
-            </button>
-          </div>
+          {/* Mic & System Audio - Normal mode only (mini: in top row) */}
+          {!isMiniMode && (
+            <div className="flex items-center bg-[#1a1a1a] rounded-lg border border-[#2d2d2d] px-3 py-1.5 gap-3" style={{WebkitAppRegion: 'no-drag'} as React.CSSProperties}>
+              <button 
+                onClick={() => setMicEnabled(!micEnabled)} 
+                className={`p-1.5 rounded-lg transition-all relative ${
+                  micEnabled 
+                    ? 'text-blue-400' + (isCapturing ? ' animate-pulse' : '')
+                    : 'text-slate-600 hover:text-slate-400'
+                }`} 
+                title={micEnabled ? "Microphone: ON (Click to disable)" : "Microphone: OFF (Click to enable)"}
+              >
+                <Mic size={18} />
+                {micEnabled && isCapturing && (
+                  <span className="absolute -top-0.5 -right-0.5 w-2 h-2 bg-blue-500 rounded-full animate-pulse"></span>
+                )}
+              </button>
+              <button 
+                onClick={() => setSystemEnabled(!systemEnabled)} 
+                className={`p-1.5 rounded-lg transition-all relative ${
+                  systemEnabled 
+                    ? 'text-cyan-400' + (isCapturing ? ' animate-pulse' : '')
+                    : 'text-slate-600 hover:text-slate-400'
+                }`}
+                title={systemEnabled 
+                  ? `System Audio: ON - ${hasBlackHole && audioInputMode === 'blackhole' ? 'BlackHole' : 'Screen Sharing'} (Click to disable)`
+                  : "System Audio: OFF (Click to enable)"
+                }
+              >
+                <Monitor size={18} />
+                {systemEnabled && isCapturing && (
+                  <span className="absolute -top-0.5 -right-0.5 w-2 h-2 bg-cyan-500 rounded-full animate-pulse"></span>
+                )}
+                {systemEnabled && hasBlackHole && audioInputMode === 'blackhole' && !isCapturing && (
+                  <span className="absolute -top-1 -right-1 w-2 h-2 bg-green-500 rounded-full border border-[#1a1a1a]"></span>
+                )}
+              </button>
+            </div>
+          )}
           
-          {/* Start/Stop Button */}
-          <button onClick={isCapturing ? stopCapturing : startCapturing} className={`flex items-center gap-1.5 ${isMiniMode ? 'px-3 py-1.5 text-xs' : 'px-6 py-2.5 text-sm'} rounded-xl font-bold transition-all shadow-lg active:scale-95 whitespace-nowrap ${isCapturing ? 'bg-[#222] hover:bg-[#333] text-white' : 'bg-blue-600 hover:bg-blue-500 text-white'}`}>
-            {isCapturing ? <Square size={isMiniMode ? 12 : 14} fill="currentColor" /> : <Play size={isMiniMode ? 12 : 14} fill="currentColor" />}
-            {isMiniMode ? (isCapturing ? 'Stop' : 'Start') : (isCapturing ? 'End Session' : 'Start Session')}
-          </button>
+          {/* Start/Stop Button - Normal mode only (mini: in top row) */}
+          {!isMiniMode && (
+            <button onClick={isCapturing ? stopCapturing : startCapturing} className={`flex items-center gap-1.5 px-6 py-2.5 text-sm rounded-xl font-bold transition-all shadow-lg active:scale-95 whitespace-nowrap ${isCapturing ? 'bg-[#222] hover:bg-[#333] text-white' : 'bg-blue-600 hover:bg-blue-500 text-white'}`} style={{WebkitAppRegion: 'no-drag'} as React.CSSProperties}>
+              {isCapturing ? <Square size={14} fill="currentColor" /> : <Play size={14} fill="currentColor" />}
+              {isCapturing ? 'End Session' : 'Start Session'}
+            </button>
+          )}
         </div>
       </header>
 
@@ -1691,18 +1722,39 @@ const App: React.FC = () => {
       )}
 
       <div className="flex flex-1 overflow-hidden relative">
-        <aside 
-          className={`${isMiniMode ? 'w-[48px]' : 'w-[68px]'} flex flex-col items-center ${isMiniMode ? 'py-3 gap-3' : 'py-6 gap-6'} border-r border-[#222]`}
-          style={{ backgroundColor: `hsla(0, 0%, 5%, ${backgroundOpacity / 100})` }}
-        >
-          <NavItem active={activeTab === 'setup'} onClick={() => setActiveTab('setup')} icon={<Settings size={isMiniMode ? 16 : 24} />} />
-          <NavItem active={activeTab === 'copilot'} onClick={() => setActiveTab('copilot')} icon={<MessageSquare size={isMiniMode ? 16 : 24} />} />
-          <NavItem active={activeTab === 'history'} onClick={() => setActiveTab('history')} icon={<History size={isMiniMode ? 16 : 24} />} />
-          <NavItem active={activeTab === 'usage'} onClick={() => setActiveTab('usage')} icon={<PieChart size={isMiniMode ? 16 : 24} />} />
-        </aside>
+        {isMiniMode ? (
+          <aside 
+            className={`absolute left-0 top-0 bottom-0 z-20 flex flex-col items-center border-r border-[#222] overflow-hidden transition-[width] duration-200 ease-out ${sidebarHovered ? 'w-12' : 'w-2'}`}
+            style={{ backgroundColor: `hsla(0, 0%, 5%, ${backgroundOpacity / 100})` }}
+            onMouseEnter={() => setSidebarHovered(true)}
+            onMouseLeave={() => setSidebarHovered(false)}
+          >
+            <div className={`flex flex-col items-center py-3 gap-3 min-w-[48px] ${sidebarHovered ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}>
+              <NavItem active={activeTab === 'setup'} onClick={() => setActiveTab('setup')} icon={<Settings size={16} />} iconSize={16} />
+              <NavItem active={activeTab === 'copilot'} onClick={() => setActiveTab('copilot')} icon={<MessageSquare size={16} />} iconSize={16} />
+              <NavItem active={activeTab === 'history'} onClick={() => setActiveTab('history')} icon={<History size={16} />} iconSize={16} />
+              <NavItem active={activeTab === 'usage'} onClick={() => setActiveTab('usage')} icon={<PieChart size={16} />} iconSize={16} />
+            </div>
+            {!sidebarHovered && (
+              <div className="absolute inset-y-0 left-0 w-2 flex items-center justify-center cursor-pointer" title="Show sidebar">
+                <div className="w-0.5 h-8 bg-slate-600 rounded-full" />
+              </div>
+            )}
+          </aside>
+        ) : (
+          <aside 
+            className="w-[68px] flex flex-col items-center py-6 gap-6 border-r border-[#222]"
+            style={{ backgroundColor: `hsla(0, 0%, 5%, ${backgroundOpacity / 100})` }}
+          >
+            <NavItem active={activeTab === 'setup'} onClick={() => setActiveTab('setup')} icon={<Settings size={24} />} />
+            <NavItem active={activeTab === 'copilot'} onClick={() => setActiveTab('copilot')} icon={<MessageSquare size={24} />} />
+            <NavItem active={activeTab === 'history'} onClick={() => setActiveTab('history')} icon={<History size={24} />} />
+            <NavItem active={activeTab === 'usage'} onClick={() => setActiveTab('usage')} icon={<PieChart size={24} />} />
+          </aside>
+        )}
 
         <main 
-          className="flex-1 flex flex-col relative"
+          className="flex-1 flex flex-col relative min-w-0"
           style={{ backgroundColor: `hsla(0, 0%, 5%, ${backgroundOpacity / 100})` }}
         >
           {error && (
@@ -2017,8 +2069,8 @@ const App: React.FC = () => {
               </div>
               
               {/* Bottom Control Bar */}
-              <div className="absolute bottom-0 left-0 right-0 p-6 bg-gradient-to-t from-[#0d0d0d] via-[#0d0d0d] to-transparent z-20">
-                 <div className="bg-[#151515] border border-[#2d2d2d] rounded-2xl p-4 shadow-2xl flex flex-col gap-4 animate-in slide-in-from-bottom-10 duration-500">
+              <div className={`absolute bottom-0 left-0 right-0 bg-gradient-to-t from-[#0d0d0d] via-[#0d0d0d] to-transparent z-20 ${isMiniMode ? 'p-3' : 'p-6'}`}>
+                 <div className={`bg-[#151515] border border-[#2d2d2d] rounded-2xl shadow-2xl flex flex-col gap-4 animate-in slide-in-from-bottom-10 duration-500 ${isMiniMode ? 'p-3' : 'p-4'}`}>
                      {/* Manual Input Area & Regenerate */}
                      <div className="flex gap-2 items-stretch">
                          <form onSubmit={handleManualSubmit} className="flex gap-2 flex-1">
@@ -2058,24 +2110,23 @@ const App: React.FC = () => {
                          )}
                      </div>
 
-                     <div className="flex items-center justify-between border-t border-[#2d2d2d] pt-3">
-                         <div className="flex items-center gap-6">
+                     <div className={`flex items-center border-t border-[#2d2d2d] pt-3 ${isMiniMode ? 'gap-2' : 'gap-4'}`}>
                              {/* Provider Status */}
-                             <div className="flex items-center gap-2">
+                             <div className="flex items-center gap-2 flex-shrink-0">
                                  {isCapturing ? (
                                     <div className="flex items-center gap-2 text-green-500">
                                         <span className="relative flex h-2.5 w-2.5"><span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-400 opacity-75"></span><span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-green-500"></span></span>
-                                        <span className="text-[10px] font-black uppercase tracking-widest hidden sm:block">{provider === 'gemini' ? 'Gemini Live' : 'OpenAI Voice'}</span>
+                                        <span className={`text-[10px] font-black uppercase tracking-widest ${isMiniMode ? '' : 'hidden sm:block'}`}>{provider === 'gemini' ? 'Gemini Live' : 'OpenAI Voice'}</span>
                                     </div>
                                  ) : (
                                      <span className="text-[10px] font-bold text-slate-500 uppercase tracking-widest">Ready</span>
                                  )}
                              </div>
 
-                             {/* Responsive Response Length Slider */}
-                             <div className="flex items-center gap-2 group border-l border-[#2d2d2d] pl-6">
-                                 <BarChart3 size={12} className="text-orange-400" />
-                                 <div className="flex flex-col w-24">
+                             {/* Response Length Slider - equal flex */}
+                             <div className={`flex items-center gap-2 group border-l border-[#2d2d2d] flex-1 min-w-0 ${isMiniMode ? 'pl-2' : 'pl-4'}`}>
+                                 <BarChart3 size={isMiniMode ? 10 : 12} className="text-orange-400 flex-shrink-0" />
+                                 <div className="flex flex-col flex-1 min-w-0">
                                      <span className="text-[8px] font-bold uppercase text-slate-500 mb-0.5 flex justify-between"><span>Short</span><span>Long</span></span>
                                      <input 
                                          type="range" 
@@ -2084,18 +2135,24 @@ const App: React.FC = () => {
                                          step="10" 
                                          value={context.responseLength} 
                                          onChange={(e) => setContext(p => ({ ...p, responseLength: parseInt(e.target.value) }))} 
-                                         className="h-1 bg-[#2d2d2d] rounded-lg appearance-none cursor-pointer accent-orange-500" 
+                                         className="h-1 w-full bg-[#2d2d2d] rounded-lg appearance-none cursor-pointer accent-orange-500 min-w-0" 
                                      />
                                  </div>
                              </div>
 
-                             {/* Mic Sensitivity */}
-                             <div className="flex items-center gap-2 group border-l border-[#2d2d2d] pl-6 hidden sm:flex">
-                                 <Volume2 size={12} className="text-green-400" />
-                                 <input type="range" min="0.5" max="5.0" step="0.1" value={micSensitivity} onChange={(e) => setMicSensitivity(parseFloat(e.target.value))} className="w-20 h-1 bg-[#2d2d2d] rounded-lg appearance-none cursor-pointer accent-slate-500 hover:accent-green-500 transition-colors" />
+                             {/* Mic Gain - equal flex, always show in mini else sm+ */}
+                             <div className={`flex items-center gap-2 group border-l border-[#2d2d2d] flex-1 min-w-0 ${isMiniMode ? 'pl-2 flex' : 'pl-4 hidden sm:flex'}`}>
+                                 <Volume2 size={isMiniMode ? 10 : 12} className="text-green-400 flex-shrink-0" />
+                                 <div className="flex flex-col flex-1 min-w-0">
+                                     <span className="text-[8px] font-bold uppercase text-slate-500 mb-0.5">Gain</span>
+                                     <input type="range" min="0.5" max="5.0" step="0.1" value={micSensitivity} onChange={(e) => setMicSensitivity(parseFloat(e.target.value))} className="h-1 w-full bg-[#2d2d2d] rounded-lg appearance-none cursor-pointer accent-slate-500 hover:accent-green-500 transition-colors min-w-0" />
+                                 </div>
                              </div>
-                         </div>
-                         <canvas ref={visualizerCanvasRef} width={100} height={20} className="opacity-40" />
+
+                             {/* Audio Visualizer - equal flex */}
+                             <div className={`flex items-center justify-center border-l border-[#2d2d2d] flex-1 min-w-0 ${isMiniMode ? 'pl-2' : 'pl-4'}`}>
+                                 <canvas ref={visualizerCanvasRef} width={isMiniMode ? 80 : 120} height={20} className="opacity-40 max-w-full h-5 object-contain" />
+                             </div>
                      </div>
                  </div>
               </div>
@@ -2135,8 +2192,8 @@ const App: React.FC = () => {
   );
 };
 
-const NavItem: React.FC<{ active: boolean; onClick: () => void; icon: React.ReactNode }> = ({ active, onClick, icon }) => (
-  <button onClick={onClick} className={`p-3.5 rounded-2xl transition-all duration-300 active:scale-90 shadow-sm ${active ? 'bg-blue-600 text-white shadow-blue-600/30 shadow-xl' : 'text-slate-600 hover:bg-[#1a1a1a] hover:text-slate-300'}`}>{React.isValidElement(icon) ? React.cloneElement(icon as React.ReactElement<any>, { size: 24 }) : icon}</button>
+const NavItem: React.FC<{ active: boolean; onClick: () => void; icon: React.ReactNode; iconSize?: number }> = ({ active, onClick, icon, iconSize = 24 }) => (
+  <button onClick={onClick} className={`rounded-2xl transition-all duration-300 active:scale-90 shadow-sm ${iconSize <= 16 ? 'p-2' : 'p-3.5'} ${active ? 'bg-blue-600 text-white shadow-blue-600/30 shadow-xl' : 'text-slate-600 hover:bg-[#1a1a1a] hover:text-slate-300'}`}>{React.isValidElement(icon) ? React.cloneElement(icon as React.ReactElement<any>, { size: iconSize }) : icon}</button>
 );
 
 export default App;

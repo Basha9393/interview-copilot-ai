@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Eye, MousePointer, Pin, EyeOff } from 'lucide-react';
+import { Eye, MousePointer, Pin, EyeOff, PanelBottom } from 'lucide-react';
 
 declare global {
   interface Window {
@@ -12,6 +12,9 @@ export function StealthMode({ opacity, onOpacityChange }: { opacity: number, onO
   const [alwaysOnTop, setAlwaysOnTop] = useState(false);
   const [clickThrough, setClickThrough] = useState(false);
   const [screenInvisible, setScreenInvisible] = useState(false);
+  const [hasDoneFirstPinThisSession, setHasDoneFirstPinThisSession] = useState(false);
+  const [dockSupported, setDockSupported] = useState(true);
+  const [dockVisible, setDockVisible] = useState(true);
 
   useEffect(() => {
     // Check if running in Electron
@@ -19,24 +22,39 @@ export function StealthMode({ opacity, onOpacityChange }: { opacity: number, onO
     setIsElectron(electronCheck);
     
     if (electronCheck) {
-      // Listen for changes from keyboard shortcut and main process
       const ipcRenderer = window.require?.('electron')?.ipcRenderer;
       if (ipcRenderer) {
+        // Ensure pin (always on top) and dock start OFF at launch
+        ipcRenderer.send('set-always-on-top', false);
+
         const handleClickThroughToggle = (_event: any, enabled: boolean) => {
           setClickThrough(enabled);
         };
-        
         const handleInvisibilityStatus = (_event: any, enabled: boolean) => {
           setScreenInvisible(enabled);
         };
-        
+        const handleDockVisibilityChanged = (_event: any, visible: boolean) => {
+          setDockVisible(visible);
+        };
+
         ipcRenderer.on('click-through-toggled', handleClickThroughToggle);
         ipcRenderer.on('screen-invisible-status', handleInvisibilityStatus);
-        
-        // Cleanup listeners on unmount
+        ipcRenderer.on('dock-visibility-changed', handleDockVisibilityChanged);
+
+        // Fetch dock support and saved preference (macOS)
+        ipcRenderer.invoke('get-dock-supported').then((supported: boolean) => {
+          setDockSupported(!!supported);
+          if (supported) {
+            return ipcRenderer.invoke('get-dock-preference') as Promise<{ dockVisible: boolean }>;
+          }
+        }).then((pref?: { dockVisible: boolean }) => {
+          if (pref) setDockVisible(pref.dockVisible);
+        }).catch(() => {});
+
         return () => {
           ipcRenderer.removeListener('click-through-toggled', handleClickThroughToggle);
           ipcRenderer.removeListener('screen-invisible-status', handleInvisibilityStatus);
+          ipcRenderer.removeListener('dock-visibility-changed', handleDockVisibilityChanged);
         };
       }
     }
@@ -51,10 +69,27 @@ export function StealthMode({ opacity, onOpacityChange }: { opacity: number, onO
   };
 
   const handleAlwaysOnTop = () => {
-    const newValue = !alwaysOnTop;
-    setAlwaysOnTop(newValue);
     const ipcRenderer = window.require?.('electron')?.ipcRenderer;
-    if (ipcRenderer) {
+    if (!ipcRenderer) return;
+
+    const isFirstPinThisSession = !hasDoneFirstPinThisSession && !alwaysOnTop;
+
+    if (isFirstPinThisSession) {
+      // First pin click this session: run pin → unpin → pin with 0.3s gaps (resets on app restart)
+      setHasDoneFirstPinThisSession(true);
+      ipcRenderer.send('set-always-on-top', true);
+      setAlwaysOnTop(true);
+      setTimeout(() => {
+        ipcRenderer.send('set-always-on-top', false);
+        setAlwaysOnTop(false);
+        setTimeout(() => {
+          ipcRenderer.send('set-always-on-top', true);
+          setAlwaysOnTop(true);
+        }, 300);
+      }, 300);
+    } else {
+      const newValue = !alwaysOnTop;
+      setAlwaysOnTop(newValue);
       ipcRenderer.send('set-always-on-top', newValue);
     }
   };
@@ -74,6 +109,14 @@ export function StealthMode({ opacity, onOpacityChange }: { opacity: number, onO
     const ipcRenderer = window.require?.('electron')?.ipcRenderer;
     if (ipcRenderer) {
       ipcRenderer.send('set-screen-invisible', newValue);
+    }
+  };
+
+  const handleDockToggle = () => {
+    const ipcRenderer = window.require?.('electron')?.ipcRenderer;
+    if (ipcRenderer && dockSupported) {
+      ipcRenderer.send('set-dock-visible', !dockVisible);
+      setDockVisible(!dockVisible);
     }
   };
 
@@ -100,7 +143,7 @@ export function StealthMode({ opacity, onOpacityChange }: { opacity: number, onO
       {/* Screen Invisibility Toggle */}
       <button
         onClick={handleScreenInvisible}
-        className={`p-1.5 rounded-lg transition-colors ${screenInvisible ? 'text-red-400 animate-pulse' : 'text-slate-600'}`}
+        className={`p-1.5 rounded-lg transition-colors ${screenInvisible ? 'text-red-400' : 'text-slate-600'}`}
         title={screenInvisible ? "🔒 INVISIBILITY ON - Hidden from Zoom/Teams\n(Screenshots also blocked)" : "👁️ INVISIBILITY OFF - Visible in Screen Share\n(Click to hide from Zoom/Teams)"}
       >
         <EyeOff size={18} />
@@ -123,6 +166,17 @@ export function StealthMode({ opacity, onOpacityChange }: { opacity: number, onO
       >
         <MousePointer size={18} />
       </button>
+
+      {/* Dock visibility (macOS) - hide/show icon; independent of pin state */}
+      {dockSupported && (
+        <button
+          onClick={handleDockToggle}
+          className={`p-1.5 rounded-lg transition-colors ${!dockVisible ? 'text-amber-400' : 'text-slate-600'}`}
+          title={dockVisible ? "Hide from Dock (macOS)" : "Show in Dock (macOS)"}
+        >
+          <PanelBottom size={18} />
+        </button>
+      )}
 
       <style>{`
         .opacity-slider::-webkit-slider-thumb {
