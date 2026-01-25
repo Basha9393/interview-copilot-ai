@@ -15,24 +15,25 @@
     "electron:build:win": "npm run build && electron-builder --win --x64"
   },
   "dependencies": {
-    "react-dom": "^19.2.3",
-    "react": "^19.2.3",
-    "lucide-react": "^0.562.0",
     "@google/genai": "^1.37.0",
+    "firebase": "^12.8.0",
+    "lucide-react": "^0.562.0",
+    "mammoth": "1.6.0",
     "openai": "^4.28.0",
     "pdfjs-dist": "3.11.174",
-    "mammoth": "1.6.0",
+    "react": "^19.2.3",
+    "react-dom": "^19.2.3",
     "react-markdown": "9.0.1",
     "remark-gfm": "4.0.0"
   },
   "devDependencies": {
     "@types/node": "^22.14.0",
     "@vitejs/plugin-react": "^5.0.0",
-    "typescript": "~5.8.2",
-    "vite": "^6.2.0",
+    "concurrently": "^9.1.2",
     "electron": "^33.2.0",
     "electron-builder": "^25.1.7",
-    "concurrently": "^9.1.2",
+    "typescript": "~5.8.2",
+    "vite": "^6.2.0",
     "wait-on": "^8.0.2"
   },
   "build": {
@@ -45,13 +46,19 @@
     ],
     "mac": {
       "category": "public.app-category.productivity",
-      "target": ["dmg", "zip"],
+      "target": [
+        "dmg",
+        "zip"
+      ],
       "entitlements": "electron-entitlements.plist",
       "entitlementsInherit": "electron-entitlements.plist",
       "hardenedRuntime": true
     },
     "win": {
-      "target": ["nsis", "portable"]
+      "target": [
+        "nsis",
+        "portable"
+      ]
     }
   }
 }

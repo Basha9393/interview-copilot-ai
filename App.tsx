@@ -42,11 +42,14 @@ import {
 } from 'lucide-react';
 import { GoogleGenAI, LiveServerMessage, Modality, GenerateContentResponse } from '@google/genai';
 import { encodeWAV, transcribeAudioOpenAI, generateChatCompletionOpenAI } from './openai';
-import { CopilotContext, SessionUsage, UsageStats, UsageLogEntry } from './types';
+import { CopilotContext, SessionUsage, UsageStats, UsageLogEntry, Session, PauseEvent, RegeneratedAnswer } from './types';
 import { extractTextFromFile } from './fileParser';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { StealthMode } from './StealthMode';
+import { useFirestore } from './hooks/useFirestore';
+import { SessionTimer } from './components/SessionTimer';
+import { DashboardTab } from './components/DashboardTab';
 
 interface ChatMessage {
   id: string;
@@ -284,6 +287,39 @@ const App: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [warning, setWarning] = useState<string | null>(null);
 
+  // Session Management - Declare BEFORE useEffects that use them
+  const firestore = useFirestore();
+  const [currentSession, setCurrentSession] = useState<Session | null>(null);
+  const [sessionStartTime, setSessionStartTime] = useState<number | null>(null);
+  const [isSessionPaused, setIsSessionPaused] = useState(false);
+  const [totalPausedDuration, setTotalPausedDuration] = useState(0);
+  const [pauseStartTime, setPauseStartTime] = useState<number | null>(null);
+  const sessionUpdateIntervalRef = useRef<NodeJS.Timeout | null>(null);
+  
+  // Save messages to Firestore when chatHistory changes
+  useEffect(() => {
+    if (currentSession && currentSession.status === 'active' && chatHistory.length > 0) {
+      // Debounce: save messages every 2 seconds
+      const timeoutId = setTimeout(async () => {
+        try {
+          // Get messages that haven't been saved yet (check by timestamp)
+          const recentMessages = chatHistory.filter(msg => {
+            // Only save messages from the last 5 seconds to avoid duplicates
+            return Date.now() - msg.timestamp < 5000;
+          });
+          
+          if (recentMessages.length > 0) {
+            await firestore.batchAddMessages(currentSession.id, recentMessages);
+          }
+        } catch (err) {
+          console.error('Failed to save messages to Firestore:', err);
+        }
+      }, 2000);
+      
+      return () => clearTimeout(timeoutId);
+    }
+  }, [chatHistory, currentSession, firestore]);
+
   // Settings
   const [micEnabled, setMicEnabled] = useState(true);
   const [systemEnabled, setSystemEnabled] = useState(true);
@@ -310,6 +346,7 @@ const App: React.FC = () => {
     openai: { inputTokens: 0, outputTokens: 0, audioSeconds: 0, totalCost: 0, requestCount: 0 },
     logs: []
   });
+
 
   const openAIKey = (() => {
     try {
@@ -815,6 +852,154 @@ const App: React.FC = () => {
     }
   }, [provider, isCapturing, transcriptionMode]);
 
+  // Session Management Handlers
+  const handleSessionPause = useCallback(async () => {
+    if (!currentSession || isSessionPaused) return;
+    
+    const pauseTime = Date.now();
+    setPauseStartTime(pauseTime);
+    setIsSessionPaused(true);
+    
+    const pauseEvent: PauseEvent = {
+      id: `pause-${pauseTime}`,
+      pausedAt: pauseTime,
+      resumedAt: null,
+      duration: 0
+    };
+    
+    const updatedPauseEvents = [...(currentSession.pauseEvents || []), pauseEvent];
+    
+    await firestore.updateSession(currentSession.id, {
+      status: 'paused',
+      pauseEvents: updatedPauseEvents
+    });
+    
+    setCurrentSession(prev => prev ? { ...prev, status: 'paused', pauseEvents: updatedPauseEvents } : null);
+  }, [currentSession, isSessionPaused, firestore]);
+
+  const handleSessionResume = useCallback(async () => {
+    if (!currentSession || !isSessionPaused || !pauseStartTime) return;
+    
+    const resumeTime = Date.now();
+    const pauseDuration = resumeTime - pauseStartTime;
+    const newTotalPaused = totalPausedDuration + pauseDuration;
+    setTotalPausedDuration(newTotalPaused);
+    setIsSessionPaused(false);
+    setPauseStartTime(null);
+    
+    // Update the last pause event
+    const updatedPauseEvents = [...(currentSession.pauseEvents || [])];
+    if (updatedPauseEvents.length > 0) {
+      const lastPause = updatedPauseEvents[updatedPauseEvents.length - 1];
+      if (lastPause.resumedAt === null) {
+        lastPause.resumedAt = resumeTime;
+        lastPause.duration = pauseDuration;
+      }
+    }
+    
+    await firestore.updateSession(currentSession.id, {
+      status: 'active',
+      pauseEvents: updatedPauseEvents
+    });
+    
+    setCurrentSession(prev => prev ? { ...prev, status: 'active', pauseEvents: updatedPauseEvents } : null);
+  }, [currentSession, isSessionPaused, pauseStartTime, totalPausedDuration, firestore]);
+
+  const handleSessionEnd = useCallback(async () => {
+    if (!currentSession) return;
+    
+    const endTime = Date.now();
+    const finalDuration = sessionStartTime 
+      ? endTime - sessionStartTime - totalPausedDuration 
+      : 0;
+    
+    // Clear update interval
+    if (sessionUpdateIntervalRef.current) {
+      clearInterval(sessionUpdateIntervalRef.current);
+      sessionUpdateIntervalRef.current = null;
+    }
+    
+    const finalStats = {
+      ...currentSession.stats,
+      totalCost: sessionUsage.gemini.totalCost + sessionUsage.openai.totalCost,
+      messageCount: chatHistory.length
+    };
+    
+    // Save final session state
+    await firestore.updateSession(currentSession.id, {
+      endTime,
+      duration: finalDuration,
+      status: 'ended',
+      stats: finalStats
+    });
+    
+    // Save all messages to Firestore
+    if (chatHistory.length > 0) {
+      try {
+        await firestore.batchAddMessages(currentSession.id, chatHistory);
+      } catch (err) {
+        console.error('Failed to save messages:', err);
+      }
+    }
+    
+    // Save usage logs
+    if (sessionUsage.logs.length > 0) {
+      for (const log of sessionUsage.logs) {
+        try {
+          await firestore.addUsageLog(currentSession.id, log);
+        } catch (err) {
+          console.error('Failed to save usage log:', err);
+        }
+      }
+    }
+    
+    setCurrentSession(null);
+    setSessionStartTime(null);
+    setIsSessionPaused(false);
+    setTotalPausedDuration(0);
+    setPauseStartTime(null);
+    
+    // Stop capturing (but don't call handleSessionEnd again)
+    setIsAIReady(false);
+    isCapturingRef.current = false;
+    setIsCapturing(false);
+    setIsProcessingOpenAI(false);
+    isProcessingOpenAIRef.current = false;
+    lastSentTranscriptRef.current = '';
+    lastSentAtRef.current = 0;
+    if (silenceTimerRef.current) {
+      clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = null;
+    }
+    
+    // Clear fragment buffer and timeout
+    if (fragmentTimeoutRef.current) {
+      clearTimeout(fragmentTimeoutRef.current);
+      fragmentTimeoutRef.current = null;
+    }
+    pendingFragmentsRef.current = [];
+    lastFragmentTimeRef.current = 0;
+
+    [micStreamRef, sysStreamRef].forEach(ref => {
+      if (ref.current) {
+        ref.current.getTracks().forEach(t => t.stop());
+        ref.current = null;
+      }
+    });
+    if (sessionRef.current) {
+      try { sessionRef.current.close(); } catch (e) {}
+      sessionRef.current = null;
+    }
+    if (audioContextRef.current) {
+      try { audioContextRef.current.close(); } catch (e) {}
+      audioContextRef.current = null;
+    }
+    if (recognitionRef.current) {
+      try { recognitionRef.current.stop(); } catch (e) {}
+      recognitionRef.current = null;
+    }
+  }, [currentSession, sessionStartTime, totalPausedDuration, sessionUsage, chatHistory, firestore]);
+
   const stopCapturing = useCallback(() => {
     setIsAIReady(false);
     isCapturingRef.current = false;
@@ -845,6 +1030,36 @@ const App: React.FC = () => {
     if (sessionRef.current) {
       try { sessionRef.current.close(); } catch (e) {}
       sessionRef.current = null;
+    }
+
+    // End session if active (but don't call handleSessionEnd here to avoid recursion)
+    if (currentSession && currentSession.status !== 'ended') {
+      const endTime = Date.now();
+      const finalDuration = sessionStartTime 
+        ? endTime - sessionStartTime - totalPausedDuration 
+        : 0;
+      
+      if (sessionUpdateIntervalRef.current) {
+        clearInterval(sessionUpdateIntervalRef.current);
+        sessionUpdateIntervalRef.current = null;
+      }
+      
+      firestore.updateSession(currentSession.id, {
+        endTime,
+        duration: finalDuration,
+        status: 'ended',
+        stats: {
+          ...currentSession.stats,
+          totalCost: sessionUsage.gemini.totalCost + sessionUsage.openai.totalCost,
+          messageCount: chatHistory.length
+        }
+      }).catch(err => console.error('Failed to end session:', err));
+      
+      setCurrentSession(null);
+      setSessionStartTime(null);
+      setIsSessionPaused(false);
+      setTotalPausedDuration(0);
+      setPauseStartTime(null);
     }
     if (audioContextRef.current) {
       try { audioContextRef.current.close(); } catch (e) {}
@@ -1180,13 +1395,25 @@ const App: React.FC = () => {
                   pendingFragmentsRef.current = [];
                   setInterimTranscript('');
 
-            setChatHistory(prev => [...prev, { 
+            const interviewerMsg = { 
               id: Math.random().toString(), 
-              role: 'interviewer', 
-                    text: combinedText, 
+              role: 'interviewer' as const, 
+              text: combinedText, 
               timestamp: Date.now() 
-            }]);
-                  generateAnswer(combinedText, provider);
+            };
+            setChatHistory(prev => [...prev, interviewerMsg]);
+            
+            // Save transcription log to Firestore
+            if (currentSession) {
+              firestore.addTranscriptEntry(currentSession.id, {
+                id: interviewerMsg.id,
+                speaker: 'Interviewer',
+                text: combinedText,
+                timestamp: interviewerMsg.timestamp
+              }).catch(err => console.error('Failed to save transcript:', err));
+            }
+            
+            generateAnswer(combinedText, provider);
                 }
               }, 5000); // 5 seconds timeout
               
@@ -1209,12 +1436,24 @@ const App: React.FC = () => {
             
             lastFragmentTimeRef.current = now;
 
-            setChatHistory(prev => [...prev, { 
+            const interviewerMsg = { 
               id: Math.random().toString(), 
-              role: 'interviewer', 
+              role: 'interviewer' as const, 
               text: fullQuestion, 
               timestamp: Date.now() 
-            }]);
+            };
+            setChatHistory(prev => [...prev, interviewerMsg]);
+            
+            // Save transcription log to Firestore
+            if (currentSession) {
+              firestore.addTranscriptEntry(currentSession.id, {
+                id: interviewerMsg.id,
+                speaker: 'Interviewer',
+                text: fullQuestion,
+                timestamp: interviewerMsg.timestamp
+              }).catch(err => console.error('Failed to save transcript:', err));
+            }
+            
             // ⭐ KEY CHANGE: Route to the selected AI provider, not transcription method
             generateAnswer(fullQuestion, provider);
           }
@@ -1264,12 +1503,24 @@ const App: React.FC = () => {
                       if (lower.includes('www.') || lower.includes('.com') || lower.includes('subs by')) return;
                       if (isSelfReflection(text, lastCopilotResponseRef.current)) return;
 
-                      setChatHistory(prev => [...prev, { 
+                      const interviewerMsg = { 
                           id: Math.random().toString(), 
-                          role: 'interviewer', 
+                          role: 'interviewer' as const, 
                           text: text, 
                           timestamp: Date.now() 
-                      }]);
+                      };
+                      setChatHistory(prev => [...prev, interviewerMsg]);
+                      
+                      // Save transcription log to Firestore
+                      if (currentSession) {
+                        firestore.addTranscriptEntry(currentSession.id, {
+                          id: interviewerMsg.id,
+                          speaker: 'Interviewer',
+                          text: text,
+                          timestamp: interviewerMsg.timestamp
+                        }).catch(err => console.error('Failed to save transcript:', err));
+                      }
+                      
                       generateAnswer(text, provider);
                  }
              } catch (e: any) {
@@ -1342,6 +1593,17 @@ const App: React.FC = () => {
 
                       const interviewerMsg = { id: Math.random().toString(), role: 'interviewer' as const, text, timestamp: Date.now() };
                       flushSync(() => setChatHistory(prev => [...prev, interviewerMsg]));
+                      
+                      // Save transcription log to Firestore
+                      if (currentSession) {
+                        firestore.addTranscriptEntry(currentSession.id, {
+                          id: interviewerMsg.id,
+                          speaker: 'Interviewer',
+                          text: text,
+                          timestamp: interviewerMsg.timestamp
+                        }).catch(err => console.error('Failed to save transcript:', err));
+                      }
+                      
                       setInterimTranscript('');
                       setIsProcessingOpenAI(false);
                       isProcessingOpenAIRef.current = false;
@@ -1410,13 +1672,26 @@ const App: React.FC = () => {
       setManualInput('');
       setSelectedImage(null);
       if (imageInputRef.current) imageInputRef.current.value = '';
-      setChatHistory(prev => [...prev, { 
+      
+      const interviewerMsg = { 
         id: Math.random().toString(), 
-        role: 'interviewer', 
+        role: 'interviewer' as const, 
         text: questionText, 
         timestamp: Date.now(),
         image: imageData
-      }]);
+      };
+      setChatHistory(prev => [...prev, interviewerMsg]);
+      
+      // Save transcription log to Firestore
+      if (currentSession) {
+        firestore.addTranscriptEntry(currentSession.id, {
+          id: interviewerMsg.id,
+          speaker: 'Interviewer',
+          text: questionText,
+          timestamp: interviewerMsg.timestamp
+        }).catch(err => console.error('Failed to save transcript:', err));
+      }
+      
       generateAnswer(questionText, provider, imageData);
     }
   };
@@ -1646,6 +1921,103 @@ const App: React.FC = () => {
       setIsCapturing(true); 
       setIsAIReady(true); // Mark AI as ready
       setActiveTab('copilot');
+
+      // Create new session
+      const startNewSession = async () => {
+        try {
+          const startTime = Date.now();
+          setSessionStartTime(startTime);
+          setIsSessionPaused(false);
+          setTotalPausedDuration(0);
+          
+          const sessionData: Partial<Session> = {
+            startTime,
+            endTime: null,
+            duration: 0,
+            status: 'active',
+            context: {
+              role: context.role || '',
+              domain: context.domain || '',
+              resumeSummary: context.resume.substring(0, 200),
+              jdSummary: context.jobDescription.substring(0, 200)
+            },
+            stats: {
+              totalCost: 0,
+              messageCount: 0,
+              regenerationCount: 0
+            },
+            pauseEvents: []
+          };
+
+          const sessionId = await firestore.createSession(sessionData);
+          const newSession: Session = {
+            id: sessionId,
+            startTime,
+            endTime: null,
+            duration: 0,
+            status: 'active',
+            context: sessionData.context!,
+            stats: sessionData.stats!,
+            pauseEvents: [],
+            createdAt: startTime,
+            updatedAt: startTime
+          };
+          setCurrentSession(newSession);
+
+          // Auto-save session every 5 seconds
+          sessionUpdateIntervalRef.current = setInterval(() => {
+            setCurrentSession(prev => {
+              if (prev && prev.id === sessionId && !isSessionPaused) {
+                const now = Date.now();
+                const activeDuration = now - startTime - totalPausedDuration;
+                firestore.updateSession(sessionId, {
+                  duration: activeDuration,
+                  stats: {
+                    ...prev.stats,
+                    totalCost: sessionUsage.gemini.totalCost + sessionUsage.openai.totalCost,
+                    messageCount: chatHistory.length
+                  }
+                }).catch(err => console.error('Failed to update session:', err));
+              }
+              return prev;
+            });
+          }, 5000);
+        } catch (err: any) {
+          console.error('Failed to create session:', err);
+          // Don't show error - local sessions work fine without Firebase
+          // Just create a local session ID
+          const startTime = Date.now();
+          setSessionStartTime(startTime);
+          setIsSessionPaused(false);
+          setTotalPausedDuration(0);
+          
+          const localSessionId = `local-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+          const newSession: Session = {
+            id: localSessionId,
+            startTime,
+            endTime: null,
+            duration: 0,
+            status: 'active',
+            context: {
+              role: context.role || '',
+              domain: context.domain || '',
+              resumeSummary: context.resume.substring(0, 200),
+              jdSummary: context.jobDescription.substring(0, 200)
+            },
+            stats: {
+              totalCost: 0,
+              messageCount: 0,
+              regenerationCount: 0
+            },
+            pauseEvents: [],
+            createdAt: startTime,
+            updatedAt: startTime
+          };
+          setCurrentSession(newSession);
+          console.log('📦 Created local session (Firestore not configured)');
+        }
+      };
+      startNewSession();
 
       const updateLevel = () => {
         if (!isCapturingRef.current) return;
@@ -2559,94 +2931,23 @@ const App: React.FC = () => {
           )}
 
           {activeTab === 'usage' && (
-             <div className="h-full overflow-y-auto custom-scrollbar p-10 animate-in fade-in duration-500">
-                <div className="max-w-4xl mx-auto space-y-12">
-                   <header>
-                      <h2 className="text-3xl font-bold tracking-tight">Session Usage</h2>
-                      <p className="text-slate-500 text-sm">Real-time cost estimation and token tracking.</p>
-                   </header>
-
-                   {/* Cost Overview */}
-                   <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-                      <div className="p-6 bg-[#1a1a1a] rounded-3xl border border-[#2d2d2d] flex flex-col justify-between h-40">
-                          <div className="flex justify-between items-start">
-                             <div className="p-2 bg-green-500/10 rounded-lg"><DollarSign size={20} className="text-green-500" /></div>
-                             <span className="text-[10px] uppercase font-black tracking-widest text-slate-500">Total Cost</span>
-                          </div>
-                          <div>
-                             <p className="text-3xl font-bold text-white">${(sessionUsage.gemini.totalCost + sessionUsage.openai.totalCost).toFixed(4)}</p>
-                             <p className="text-xs text-slate-500 mt-1">Combined session estimate</p>
-                          </div>
-                      </div>
-                      <div className="p-6 bg-[#1a1a1a] rounded-3xl border border-[#2d2d2d] flex flex-col justify-between h-40">
-                          <div className="flex justify-between items-start">
-                             <div className="p-2 bg-blue-500/10 rounded-lg"><Cpu size={20} className="text-blue-500" /></div>
-                             <span className="text-[10px] uppercase font-black tracking-widest text-slate-500">Gemini Usage</span>
-                          </div>
-                          <div>
-                             <p className="text-xl font-bold text-white">${sessionUsage.gemini.totalCost.toFixed(4)}</p>
-                             <div className="flex gap-3 mt-2 text-xs text-slate-500">
-                                <span>In: {(sessionUsage.gemini.inputTokens / 1000).toFixed(1)}k</span>
-                                <span>Out: {(sessionUsage.gemini.outputTokens / 1000).toFixed(1)}k</span>
-                             </div>
-                          </div>
-                      </div>
-                      <div className="p-6 bg-[#1a1a1a] rounded-3xl border border-[#2d2d2d] flex flex-col justify-between h-40">
-                          <div className="flex justify-between items-start">
-                             <div className="p-2 bg-purple-500/10 rounded-lg"><Zap size={20} className="text-purple-500" /></div>
-                             <span className="text-[10px] uppercase font-black tracking-widest text-slate-500">OpenAI Usage</span>
-                          </div>
-                          <div>
-                             <p className="text-xl font-bold text-white">${sessionUsage.openai.totalCost.toFixed(4)}</p>
-                             <div className="flex gap-3 mt-2 text-xs text-slate-500">
-                                <span>Tokens: {((sessionUsage.openai.inputTokens + sessionUsage.openai.outputTokens) / 1000).toFixed(1)}k</span>
-                                <span>Audio: {(sessionUsage.openai.audioSeconds / 60).toFixed(1)}m</span>
-                             </div>
-                          </div>
-                      </div>
-                   </div>
-
-                   {/* Detailed Logs */}
-                   <div className="space-y-6">
-                      <h3 className="text-sm font-bold uppercase text-slate-500 tracking-widest">Transaction Logs</h3>
-                      <div className="overflow-hidden rounded-2xl border border-[#2d2d2d]">
-                         <table className="w-full text-sm text-left text-slate-400">
-                            <thead className="text-xs text-slate-200 uppercase bg-[#1a1a1a]">
-                               <tr>
-                                  <th className="px-6 py-4 font-bold">Time</th>
-                                  <th className="px-6 py-4">Provider</th>
-                                  <th className="px-6 py-4">Action</th>
-                                  <th className="px-6 py-4">Model</th>
-                                  <th className="px-6 py-4">Details</th>
-                                  <th className="px-6 py-4 text-right">Cost</th>
-                               </tr>
-                            </thead>
-                            <tbody className="divide-y divide-[#2d2d2d] bg-[#151515]">
-                               {sessionUsage.logs.length === 0 ? (
-                                   <tr><td colSpan={6} className="px-6 py-8 text-center text-slate-600 italic">No activity recorded yet</td></tr>
-                               ) : (
-                                   sessionUsage.logs.map((log) => (
-                                       <tr key={log.id} className="hover:bg-[#1a1a1a] transition-colors">
-                                            <td className="px-6 py-4 font-mono text-xs">{new Date(log.timestamp).toLocaleTimeString()}</td>
-                                            <td className="px-6 py-4">
-                                                <span className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[10px] font-bold uppercase ${log.provider === 'gemini' ? 'bg-blue-500/10 text-blue-400' : 'bg-purple-500/10 text-purple-400'}`}>
-                                                    {log.provider === 'gemini' ? <Cpu size={10} /> : <Zap size={10} />}
-                                                    {log.provider}
-                                                </span>
-                                            </td>
-                                            <td className="px-6 py-4 font-medium text-slate-300">{log.type}</td>
-                                            <td className="px-6 py-4 text-xs font-mono">{log.model}</td>
-                                            <td className="px-6 py-4 text-xs text-slate-500">{log.details}</td>
-                                            <td className="px-6 py-4 text-right text-white font-mono">${log.cost.toFixed(5)}</td>
-                                       </tr>
-                                   ))
-                               )}
-                            </tbody>
-                         </table>
-                      </div>
-                   </div>
-                </div>
-             </div>
+             <DashboardTab 
+               currentSession={currentSession}
+               sessionUsage={sessionUsage}
+               firestore={firestore}
+               onSessionSelect={(sessionId) => {
+                 // Load session details
+                 firestore.getSession(sessionId).then(session => {
+                   if (session) {
+                     // Load messages for this session
+                     firestore.getMessages(sessionId).then(messages => {
+                       setChatHistory(messages);
+                       setActiveTab('copilot');
+                     });
+                   }
+                 });
+               }}
+             />
           )}
 
           {activeTab === 'copilot' && (
@@ -2660,8 +2961,53 @@ const App: React.FC = () => {
                   userHasScrolledRef.current = !isAtBottom; // If not at bottom, user has scrolled
                 }}
               >
-                {/* Provider & Transcription Mode Status - Shown in chat body */}
-                {isCapturing && isAIReady && (
+                {/* Session Timer & Status - Shown at top when session is active */}
+                {currentSession && currentSession.status !== 'ended' && (
+                  <div className="mb-4 p-4 bg-[#1a1a1a] rounded-2xl border border-[#2d2d2d] animate-in fade-in slide-in-from-top-2 duration-200">
+                    <div className="flex items-center justify-between mb-3">
+                      <div>
+                        <h3 className="text-sm font-bold text-white mb-1">Active Session</h3>
+                        <p className="text-xs text-slate-400">
+                          {currentSession.context.role ? `${currentSession.context.role} • ${currentSession.context.domain || 'General'}` : 'Interview Session'}
+                        </p>
+                      </div>
+                      <SessionTimer
+                        startTime={sessionStartTime || currentSession.startTime}
+                        isPaused={isSessionPaused}
+                        totalPausedDuration={totalPausedDuration}
+                        onPause={handleSessionPause}
+                        onResume={handleSessionResume}
+                        onEnd={handleSessionEnd}
+                      />
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-green-500/20 border border-green-500/50">
+                        <span className="w-1.5 h-1.5 bg-green-500 rounded-full animate-pulse"></span>
+                        <span className="text-[10px] font-bold text-green-400">
+                          {provider === 'gemini' ? '🤖 GEMINI' : '🧠 OPENAI'}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-500/20 border border-blue-500/50">
+                        <span className="text-[10px] font-bold text-blue-400">
+                          {transcriptionMode === 'gemini-live' ? '🎤 Live' : transcriptionMode === 'ai' ? '🤖 AI' : '🎙️ Whisper'}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-purple-500/20 border border-purple-500/50">
+                        <span className="text-[10px] font-bold text-purple-400">
+                          💰 ${(sessionUsage.gemini.totalCost + sessionUsage.openai.totalCost).toFixed(4)}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-orange-500/20 border border-orange-500/50">
+                        <span className="text-[10px] font-bold text-orange-400">
+                          📝 {chatHistory.length} messages
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                )}
+                
+                {/* Provider & Transcription Mode Status - Shown in chat body when no session */}
+                {isCapturing && isAIReady && !currentSession && (
                   <div className="flex items-center gap-3 mb-4 animate-in fade-in slide-in-from-top-2 duration-200">
                     <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-green-500/20 border border-green-500/50">
                       <span className="w-1.5 h-1.5 bg-green-500 rounded-full animate-pulse"></span>

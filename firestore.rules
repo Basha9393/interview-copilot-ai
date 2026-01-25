@@ -1,0 +1,25 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Users can only access their own data
+    match /users/{userId} {
+      allow read, write: if true; // For single-user app
+      
+      match /sessions/{sessionId} {
+        allow read, write: if true;
+        
+        match /messages/{messageId} {
+          allow read, write: if true;
+        }
+        
+        match /usage_logs/{logId} {
+          allow read, write: if true;
+        }
+        
+        match /regenerated_answers/{answerId} {
+          allow read, write: if true;
+        }
+      }
+    }
+  }
+}

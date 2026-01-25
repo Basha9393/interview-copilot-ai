@@ -46,3 +46,40 @@ export interface SessionUsage {
   openai: UsageStats;
   logs: UsageLogEntry[];
 }
+
+// Session Management Types
+export interface Session {
+  id: string;
+  startTime: number;
+  endTime: number | null;
+  duration: number; // milliseconds (active time, excluding pauses)
+  status: 'active' | 'paused' | 'ended';
+  context: {
+    role: string;
+    domain: string;
+    resumeSummary: string; // First 200 chars only
+    jdSummary: string; // First 200 chars only
+  };
+  stats: {
+    totalCost: number;
+    messageCount: number;
+    regenerationCount: number;
+  };
+  pauseEvents: PauseEvent[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface PauseEvent {
+  id: string;
+  pausedAt: number;
+  resumedAt: number | null;
+  duration: number; // milliseconds
+}
+
+export interface RegeneratedAnswer {
+  id: string;
+  originalMessageId: string;
+  regeneratedAt: number;
+  newAnswer: string;
+}

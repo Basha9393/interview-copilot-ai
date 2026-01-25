@@ -42,6 +42,7 @@ function createWindow() {
     height: 900,
     minWidth: 500,
     minHeight: 650,
+    backgroundColor: '#0a0a0a', // Dark background - ensures content is visible even if transparent
     transparent: true, // Required for opacity to work correctly
     hasShadow: false, // Prevents shadow artifacts with transparency
     frame: true,
@@ -49,6 +50,7 @@ function createWindow() {
     fullscreenable: false, // Prevents the app from going full-screen
     alwaysOnTop: false, // Start normal, can be toggled
     minimizable: false, // Use custom nano-minimize button instead (100x100, click to restore)
+    show: false, // Don't show until ready-to-show event
     webPreferences: {
       nodeIntegration: true, // Enable for IPC
       contextIsolation: false, // Allow IPC communication
@@ -61,20 +63,74 @@ function createWindow() {
     },
   });
 
+  // Set initial opacity to 1.0 (fully visible) - important for transparent windows
+  mainWindow.setOpacity(1.0);
+  console.log('✅ Initial opacity set to 1.0');
+
+  // Add error handling for loading BEFORE loading
+  mainWindow.webContents.on('did-fail-load', (event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    console.error('❌ Failed to load:', errorCode, errorDescription, 'URL:', validatedURL);
+    if (isMainFrame) {
+      console.error('Main frame failed to load. The Vite dev server might not be running.');
+      // DevTools disabled
+    }
+  });
+
+  mainWindow.webContents.on('did-finish-load', () => {
+    console.log('✅ Page finished loading successfully');
+  });
+
+  mainWindow.webContents.on('dom-ready', () => {
+    console.log('✅ DOM ready - content should be visible');
+  });
+
   // In development, load from Vite dev server
   // In production, load from built files
   if (isDev) {
     // Read port from environment variable or default to 3000
     const devPort = process.env.VITE_PORT || '3000';
-    mainWindow.loadURL(`http://localhost:${devPort}`);
-    console.log(`✅ Connecting to Vite dev server on port ${devPort}`);
-    // DevTools removed for cleaner UI
+    const devURL = `http://localhost:${devPort}`;
+    console.log(`🔄 Attempting to load from Vite dev server: ${devURL}`);
+    mainWindow.loadURL(devURL).catch(err => {
+      console.error('❌ Error loading URL:', err);
+    });
   } else {
     // In packaged app, resources are in app.getAppPath()
     const indexPath = path.join(app.getAppPath(), 'dist', 'index.html');
-    mainWindow.loadFile(indexPath);
+    console.log(`🔄 Loading from file: ${indexPath}`);
+    mainWindow.loadFile(indexPath).catch(err => {
+      console.error('❌ Error loading file:', err);
+    });
   }
-  
+
+  // Show window when ready
+  mainWindow.once('ready-to-show', () => {
+    if (!mainWindow.isVisible()) {
+      mainWindow.show();
+    }
+    if (!mainWindow.isFocused()) {
+      mainWindow.focus();
+    }
+    // Ensure opacity is still 1.0
+    mainWindow.setOpacity(1.0);
+    console.log('✅ Window shown and focused');
+    
+    // DevTools disabled - keep console hidden
+  });
+
+  // Fallback: Show window after a short delay if ready-to-show doesn't fire
+  setTimeout(() => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (!mainWindow.isVisible()) {
+        mainWindow.show();
+        mainWindow.center(); // Center on screen
+        mainWindow.focus();
+        mainWindow.setOpacity(1.0); // Ensure opacity is 1.0
+        console.log('✅ Window shown (fallback) and centered');
+      }
+    }
+  }, 1000);
+
   // Add error handling for loading
   mainWindow.webContents.on('did-fail-load', (event, errorCode, errorDescription) => {
     console.error('Failed to load:', errorCode, errorDescription);
@@ -452,6 +508,12 @@ app.whenReady().then(() => {
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
       createWindow();
+    } else if (mainWindow) {
+      // If window exists but is hidden, show it
+      if (!mainWindow.isVisible()) {
+        mainWindow.show();
+      }
+      mainWindow.focus();
     }
   });
 });
