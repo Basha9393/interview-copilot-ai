@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { flushSync } from 'react-dom';
 import { 
   Mic, 
   Settings, 
@@ -54,6 +55,15 @@ interface ChatMessage {
 
 const TARGET_SAMPLE_RATE = 16000;
 
+// --- VAD & Audio Engine Constants (match reference "flawless" flow) ---
+const NOISE_FLOOR_THRESHOLD = 25;           // out of 255; below = silence
+const SPEECH_ACTIVATION_THRESHOLD = 40;     // out of 255; above = active speech (avoids door slam / clicks)
+const SILENCE_TIMER_MS_OPENAI = 800;        // OpenAI/Whisper: wait before commit (magic number for human speech)
+const SILENCE_TIMER_MS_PUNCTUATION_END = 250;   // Gemini: ?.! → quick commit
+const SILENCE_TIMER_MS_COMMA = 1200;        // Gemini: "," → user pausing, wait longer
+const SILENCE_TIMER_MS_DEFAULT = 600;       // Gemini: no strong punctuation
+const MIN_SPEECH_SAMPLES = 3200;            // ~0.2s at 16kHz; avoids processing clicks/pops
+
 // Pricing Constants (Estimated)
 const COSTS = {
   GEMINI_INPUT_PER_1M: 0.075,
@@ -66,6 +76,15 @@ const COSTS = {
 function containsNonLatin(text: string): boolean {
   // Expanded to include Cyrillic, Hebrew, Arabic, Thai, in addition to CJK and Indian scripts
   return /[\u0400-\u04FF\u0590-\u05FF\u0600-\u06FF\u0900-\u0DFF\u0E00-\u0E7F\u3000-\u9FFF\uAC00-\uD7AF]/.test(text);
+}
+
+/** Punctuation-aware timeout (ms) for Live-driven commit. Reference "flawless" flow. */
+function getPunctuationTimeoutMs(trimmed: string): number {
+  if (!trimmed || trimmed.length < 2) return SILENCE_TIMER_MS_DEFAULT;
+  const last = trimmed.slice(-1);
+  if (['?', '.', '!'].includes(last)) return SILENCE_TIMER_MS_PUNCTUATION_END;
+  if (last === ',') return SILENCE_TIMER_MS_COMMA;
+  return SILENCE_TIMER_MS_DEFAULT;
 }
 
 function encode(bytes: Uint8Array) {
@@ -229,7 +248,9 @@ const App: React.FC = () => {
   
   const [micSensitivity, setMicSensitivity] = useState(1.5);
   const [provider, setProvider] = useState<'gemini' | 'openai'>('gemini');
-  const [transcriptionMode, setTranscriptionMode] = useState<'gemini-live' | 'whisper'>('gemini-live');
+  const [transcriptionMode, setTranscriptionMode] = useState<'gemini-live' | 'whisper' | 'ai'>('gemini-live');
+  const transcriptionModeRef = useRef<'gemini-live' | 'whisper' | 'ai'>(transcriptionMode);
+  useEffect(() => { transcriptionModeRef.current = transcriptionMode; }, [transcriptionMode]);
   const [isProcessingOpenAI, setIsProcessingOpenAI] = useState(false);
   const [isAIReady, setIsAIReady] = useState(false);
   
@@ -278,6 +299,9 @@ const App: React.FC = () => {
   const userHasScrolledRef = useRef<boolean>(false); // Track if user manually scrolled
   const isAIReadyRef = useRef<boolean>(false); // Sync ref for audio processing
   const didLogWaitingRef = useRef<boolean>(false); // For logging
+  const isProcessingOpenAIRef = useRef<boolean>(false); // AI mode: skip Live UI updates while Whisper in flight
+  const lastSentTranscriptRef = useRef<string>('');
+  const lastSentAtRef = useRef<number>(0);
 
   useEffect(() => {
     chatHistoryRef.current = chatHistory;
@@ -373,7 +397,7 @@ const App: React.FC = () => {
               noiseSuppression: true,
               autoGainControl: true,
               channelCount: 1,
-              sampleRate: 16000
+              sampleRate: TARGET_SAMPLE_RATE
             }
           });
           micStreamRef.current = micStream;
@@ -410,7 +434,7 @@ const App: React.FC = () => {
                   noiseSuppression: false,
                   autoGainControl: false,
                   channelCount: 2,
-                  sampleRate: 16000
+                  sampleRate: TARGET_SAMPLE_RATE
                 }
               });
               console.log('🖥️ BlackHole system audio added to session');
@@ -501,7 +525,7 @@ const App: React.FC = () => {
   }, []);
 
   // Hot-swap transcription mode during active session
-  const handleTranscriptionModeSwitch = useCallback(async (newMode: 'gemini-live' | 'whisper') => {
+  const handleTranscriptionModeSwitch = useCallback(async (newMode: 'gemini-live' | 'whisper' | 'ai') => {
     if (!isCapturing) {
       setTranscriptionMode(newMode);
       return;
@@ -511,96 +535,160 @@ const App: React.FC = () => {
     
     if (transcriptionMode === newMode) return; // Already in this mode
     
-    // Clear any previous warnings/errors
     setWarning(null);
     setError(null);
 
-    // Switch from Gemini Live to Whisper
-    if (transcriptionMode === 'gemini-live' && newMode === 'whisper') {
-      // Save any interim transcript
-      const pendingText = transcriptionBufferRef.current.trim();
-      
-      // Disconnect Gemini Live
-      if (sessionRef.current) {
-        try {
-          sessionRef.current.close();
-          sessionRef.current = null;
-          console.log('🔌 Gemini Live disconnected');
-        } catch (e) {
-          console.warn('Error closing Gemini Live:', e);
+    const connectLiveForAI = async () => {
+      setIsAIReady(false);
+      const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+      const session = await ai.live.connect({
+        model: 'gemini-2.0-flash-exp',
+        callbacks: {
+          onopen: () => { setIsAIReady(true); isAIReadyRef.current = true; },
+          onmessage: async (m: any) => {
+            if (m.serverContent?.inputTranscription?.text) {
+              const t = m.serverContent.inputTranscription.text;
+              if (!containsNonLatin(t)) {
+                hasSpeechRef.current = true;
+                transcriptionBufferRef.current += t;
+                if (!isProcessingOpenAIRef.current) {
+                  flushSync(() => setInterimTranscript(transcriptionBufferRef.current));
+                }
+                if (newMode === 'gemini-live') {
+                  if (silenceTimerRef.current) { clearTimeout(silenceTimerRef.current); silenceTimerRef.current = null; }
+                  const trimmed = transcriptionBufferRef.current.trim();
+                  if (trimmed.length > 1) {
+                    const timeoutMs = getPunctuationTimeoutMs(trimmed);
+                    silenceTimerRef.current = setTimeout(() => handleTurnCommitRef.current(), timeoutMs);
+                  }
+                }
+              }
+            }
+            if (m.serverContent?.modelTurn && (provider === 'openai' || newMode === 'ai')) return;
+            if (m.serverContent?.turnComplete && newMode === 'gemini-live' && transcriptionBufferRef.current.trim().length > 0)
+              handleTurnCommitRef.current();
+          },
+          onerror: (e: any) => { console.error("❌ Gemini Live Error:", e); setError("Live Error: " + (e.message || "")); },
+          onclose: () => { sessionRef.current = null; setIsAIReady(false); isAIReadyRef.current = false; }
+        },
+        config: {
+          responseModalities: (newMode === 'ai' || provider === 'openai') ? [Modality.TEXT] : [Modality.AUDIO],
+          speechConfig: (newMode === 'ai' || provider === 'gemini') ? { voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Zephyr' } }, languageCode: 'en-US' } : undefined,
+          inputAudioTranscription: {},
+          systemInstruction: (newMode === 'ai' || provider === 'openai')
+            ? "You are a transcription service. ONLY transcribe the audio to English text. Do NOT respond or provide answers. Transcribe everything accurately in English (en-US). Ignore non-English audio."
+            : "You are an attentive listener in a job interview. You ONLY speak and transcribe English (en-US). If you detect non-English audio, completely ignore it and wait for English input. Never respond to or acknowledge non-English content. Transcribe all audio input as English."
         }
-      }
-      
-      // Initialize Whisper mode
+      });
+      sessionRef.current = session;
+    };
+
+    // Live → Whisper: disconnect Live, init buffer, Web Speech starts on next render (we're in whisper)
+    if (transcriptionMode === 'gemini-live' && newMode === 'whisper') {
+      if (sessionRef.current) { try { sessionRef.current.close(); sessionRef.current = null; } catch (e) {} }
+      transcriptionBufferRef.current = '';
+      setInterimTranscript('');
       openAIAudioBufferRef.current = [];
       openAISampleCountRef.current = 0;
       hasSpeechRef.current = false;
-      
-      setTranscriptionMode(newMode);
-      setIsAIReady(true); // Whisper is always ready
+      transcriptionModeRef.current = 'whisper';
+      setTranscriptionMode('whisper');
+      setIsAIReady(true);
       console.log('✅ Switched to Whisper mode');
     }
-    
-    // Switch from Whisper to Gemini Live
-    if (transcriptionMode === 'whisper' && newMode === 'gemini-live') {
-      // Process any pending Whisper audio first
-      if (openAISampleCountRef.current > 3200 && hasSpeechRef.current) {
-        console.log('📦 Processing pending Whisper audio before switch...');
+
+    // Live → AI: keep Live, start buffering (Live = UI; Whisper = actual on commit)
+    if (transcriptionMode === 'gemini-live' && newMode === 'ai') {
+      transcriptionBufferRef.current = '';
+      setInterimTranscript('');
+      openAIAudioBufferRef.current = [];
+      openAISampleCountRef.current = 0;
+      hasSpeechRef.current = false;
+      transcriptionModeRef.current = 'ai';
+      setTranscriptionMode('ai');
+      console.log('✅ Switched to AI mode (Live UI + Whisper actual)');
+    }
+
+    // AI → Live: stop buffering, use turnComplete for commit. Live already connected.
+    if (transcriptionMode === 'ai' && newMode === 'gemini-live') {
+      if (openAISampleCountRef.current > MIN_SPEECH_SAMPLES && hasSpeechRef.current) {
         await handleTurnCommitRef.current();
-        await new Promise(resolve => setTimeout(resolve, 500)); // Brief pause
+        await new Promise(r => setTimeout(r, 500));
       }
-      
-      // Initialize Gemini Live
+      openAIAudioBufferRef.current = [];
+      openAISampleCountRef.current = 0;
+      hasSpeechRef.current = false;
+      transcriptionModeRef.current = 'gemini-live';
+      setTranscriptionMode('gemini-live');
+      console.log('✅ Switched to Live mode');
+    }
+
+    // Whisper → Live: process pending, connect Live
+    if (transcriptionMode === 'whisper' && newMode === 'gemini-live') {
+      if (openAISampleCountRef.current > MIN_SPEECH_SAMPLES && hasSpeechRef.current) {
+        await handleTurnCommitRef.current();
+        await new Promise(r => setTimeout(r, 500));
+      }
+      if (recognitionRef.current) { try { recognitionRef.current.stop(); recognitionRef.current = null; } catch (e) {} }
+      openAIAudioBufferRef.current = [];
+      openAISampleCountRef.current = 0;
+      hasSpeechRef.current = false;
+      transcriptionModeRef.current = 'gemini-live';
       setIsAIReady(false);
-      const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
       try {
-        const session = await ai.live.connect({
-          model: 'gemini-2.0-flash-exp',
-          callbacks: {
-            onopen: () => {
-              console.log("✅ Gemini Live Connected (hot-swapped)");
-              setIsAIReady(true);
-              isAIReadyRef.current = true;
-            },
-            onmessage: async (message: any) => {
-              if (message.serverContent?.inputTranscription?.text) {
-                const transcribedText = message.serverContent.inputTranscription.text;
-                if (containsNonLatin(transcribedText)) return;
-                transcriptionBufferRef.current += transcribedText;
-                setInterimTranscript(transcriptionBufferRef.current);
-              }
-              if (message.serverContent?.modelTurn && provider === 'openai') return;
-              if (message.serverContent?.turnComplete && transcriptionBufferRef.current.trim().length > 0) {
-                handleTurnCommitRef.current();
-              }
-            },
-            onerror: (e: any) => {
-              console.error("❌ Gemini Live Error:", e);
-              setError("Live Session Error: " + (e.message || "Connection terminated"));
-            },
-            onclose: () => {
-              console.warn("⚠️ Gemini Live session closed");
-            }
-          },
-          config: {
-            responseModalities: provider === 'openai' ? [Modality.TEXT] : [Modality.AUDIO],
-            speechConfig: provider === 'gemini' ? {
-              voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Zephyr' } },
-              languageCode: 'en-US'
-            } : undefined,
-            inputAudioTranscription: {},
-            systemInstruction: provider === 'openai'
-              ? "You are a transcription service. ONLY transcribe the audio to English text. Do NOT respond or provide answers. Transcribe everything accurately in English (en-US). Ignore non-English audio."
-              : "You are an attentive listener in a job interview. You ONLY speak and transcribe English (en-US). If you detect non-English audio, completely ignore it and wait for English input. Never respond to or acknowledge non-English content. Transcribe all audio input as English."
-          }
-        });
-        sessionRef.current = session;
-        setTranscriptionMode(newMode);
-        console.log('✅ Switched to Gemini Live mode');
+        await connectLiveForAI();
+        setTranscriptionMode('gemini-live');
+        console.log('✅ Switched to Live mode');
       } catch (err: any) {
-        console.error('❌ Failed to initialize Gemini Live:', err);
-        setError('Failed to switch to Live mode: ' + err.message);
+        setError('Failed to switch to Live: ' + err.message);
       }
+    }
+
+    // Whisper → AI: connect Live, stop Web Speech, init buffer
+    if (transcriptionMode === 'whisper' && newMode === 'ai') {
+      if (recognitionRef.current) { try { recognitionRef.current.stop(); recognitionRef.current = null; } catch (e) {} }
+      openAIAudioBufferRef.current = [];
+      openAISampleCountRef.current = 0;
+      hasSpeechRef.current = false;
+      transcriptionBufferRef.current = '';
+      setInterimTranscript('');
+      transcriptionModeRef.current = 'ai';
+      setIsAIReady(false);
+      try {
+        await connectLiveForAI();
+        setTranscriptionMode('ai');
+        console.log('✅ Switched to AI mode (Live UI + Whisper actual)');
+      } catch (err: any) {
+        setError('Failed to switch to AI: ' + err.message);
+      }
+    }
+
+    // AI → Whisper: disconnect Live, start Web Speech, init buffer
+    if (transcriptionMode === 'ai' && newMode === 'whisper') {
+      if (sessionRef.current) { try { sessionRef.current.close(); sessionRef.current = null; } catch (e) {} }
+      transcriptionBufferRef.current = '';
+      setInterimTranscript('');
+      openAIAudioBufferRef.current = [];
+      openAISampleCountRef.current = 0;
+      hasSpeechRef.current = false;
+      transcriptionModeRef.current = 'whisper';
+      setTranscriptionMode('whisper');
+      setIsAIReady(true);
+      const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+      if (SpeechRecognition) {
+        const r = new SpeechRecognition();
+        r.continuous = true;
+        r.interimResults = true;
+        r.lang = 'en-US';
+        r.onresult = (ev: any) => {
+          const transcript = Array.from(ev.results).map((x: any) => x[0].transcript).join('');
+          flushSync(() => setInterimTranscript(transcript));
+        };
+        r.onend = () => { if (isCapturingRef.current) try { r.start(); } catch (_) {} };
+        r.start();
+        recognitionRef.current = r;
+      }
+      console.log('✅ Switched to Whisper mode');
     }
   }, [isCapturing, transcriptionMode, provider]);
 
@@ -683,11 +771,13 @@ const App: React.FC = () => {
   }, [provider, isCapturing, transcriptionMode]);
 
   const stopCapturing = useCallback(() => {
-    setIsAIReady(false); // Mark AI as not ready
+    setIsAIReady(false);
     isCapturingRef.current = false;
     setIsCapturing(false);
     setIsProcessingOpenAI(false);
-    
+    isProcessingOpenAIRef.current = false;
+    lastSentTranscriptRef.current = '';
+    lastSentAtRef.current = 0;
     if (silenceTimerRef.current) {
       clearTimeout(silenceTimerRef.current);
       silenceTimerRef.current = null;
@@ -830,20 +920,37 @@ const App: React.FC = () => {
 
         let fullText = '';
         let usage: any = null;
+        let updateQueue: string[] = [];
+        let rafScheduled = false;
+
+        const flushUpdates = () => {
+          if (updateQueue.length === 0) return;
+          const latestText = updateQueue[updateQueue.length - 1];
+          updateQueue = [];
+          rafScheduled = false;
+          flushSync(() => {
+            setChatHistory(prev => prev.map(msg => 
+              msg.id === copilotMsgId ? { ...msg, text: latestText } : msg
+            ));
+          });
+        };
 
         for await (const chunk of stream) {
           if (controller.signal.aborted) break;
           const textChunk = chunk.choices[0]?.delta?.content || '';
           if (textChunk) {
             fullText += textChunk;
-            setChatHistory(prev => prev.map(msg => 
-              msg.id === copilotMsgId ? { ...msg, text: fullText } : msg
-            ));
+            updateQueue.push(fullText);
+            if (!rafScheduled) {
+              rafScheduled = true;
+              requestAnimationFrame(flushUpdates);
+            }
           }
           if (chunk.usage) {
              usage = chunk.usage;
           }
         }
+        if (updateQueue.length > 0) flushUpdates();
         
         if (usage) {
             addUsage('openai', {
@@ -881,20 +988,37 @@ const App: React.FC = () => {
 
         let fullText = '';
         let finalUsageMetadata: any = null;
+        let updateQueue: string[] = [];
+        let rafScheduled = false;
+
+        const flushUpdates = () => {
+          if (updateQueue.length === 0) return;
+          const latestText = updateQueue[updateQueue.length - 1];
+          updateQueue = [];
+          rafScheduled = false;
+          flushSync(() => {
+            setChatHistory(prev => prev.map(msg => 
+              msg.id === copilotMsgId ? { ...msg, text: latestText } : msg
+            ));
+          });
+        };
 
         for await (const chunk of responseStream) {
           if (controller.signal.aborted) break;
           const textChunk = (chunk as GenerateContentResponse).text;
           if (textChunk) {
             fullText += textChunk;
-            setChatHistory(prev => prev.map(msg => 
-              msg.id === copilotMsgId ? { ...msg, text: fullText } : msg
-            ));
+            updateQueue.push(fullText);
+            if (!rafScheduled) {
+              rafScheduled = true;
+              requestAnimationFrame(flushUpdates);
+            }
           }
           if (chunk.usageMetadata) {
             finalUsageMetadata = chunk.usageMetadata;
           }
         }
+        if (updateQueue.length > 0) flushUpdates();
         
         if (finalUsageMetadata) {
             addUsage('gemini', {
@@ -1026,14 +1150,14 @@ const App: React.FC = () => {
             generateAnswer(fullQuestion, provider);
           }
       } else if (transcriptionMode === 'whisper') {
-          if (openAISampleCountRef.current > 3200 && hasSpeechRef.current) { 
+          if (openAISampleCountRef.current > MIN_SPEECH_SAMPLES && hasSpeechRef.current) { 
              if (silenceTimerRef.current) { clearTimeout(silenceTimerRef.current); silenceTimerRef.current = null; }
              
              setIsProcessingOpenAI(true);
              if (recognitionRef.current) recognitionRef.current.abort();
              
              const totalLen = openAISampleCountRef.current;
-             const audioSeconds = totalLen / 16000;
+             const audioSeconds = totalLen / TARGET_SAMPLE_RATE;
              const fullBuffer = new Float32Array(totalLen);
              let offset = 0;
              for (const chunk of openAIAudioBufferRef.current) {
@@ -1045,14 +1169,13 @@ const App: React.FC = () => {
              openAISampleCountRef.current = 0;
              hasSpeechRef.current = false;
              
-             // Update Audio Usage Cost
              addUsage('openai', { audioSeconds: audioSeconds }, {
                  model: 'whisper-1',
                  type: 'Transcription',
                  detailStr: `${audioSeconds.toFixed(1)}s audio`
              });
 
-             const wavBlob = encodeWAV(fullBuffer, 16000); 
+             const wavBlob = encodeWAV(fullBuffer, TARGET_SAMPLE_RATE); 
              
              try {
                  let text = await transcribeAudioOpenAI(wavBlob, openAIKey);
@@ -1078,7 +1201,6 @@ const App: React.FC = () => {
                           text: text, 
                           timestamp: Date.now() 
                       }]);
-                      // Route to selected AI provider
                       generateAnswer(text, provider);
                  }
              } catch (e: any) {
@@ -1087,6 +1209,86 @@ const App: React.FC = () => {
                  setInterimTranscript('');
                  setError("Transcription Failed: " + e.message);
                  if (e.message.includes("Incorrect API key") || e.message.includes("401")) {
+                    stopCapturing();
+                    setActiveTab('setup');
+                 }
+             }
+          } else {
+             openAIAudioBufferRef.current = [];
+             openAISampleCountRef.current = 0;
+             hasSpeechRef.current = false;
+          }
+      } else if (transcriptionMode === 'ai') {
+          // AI = Live (UI) + Whisper (actual). Swift replace: add Whisper first, then clear Live; only one transcription → model.
+          if (isProcessingOpenAIRef.current) return;
+          if (openAISampleCountRef.current > MIN_SPEECH_SAMPLES && hasSpeechRef.current) { 
+             if (silenceTimerRef.current) { clearTimeout(silenceTimerRef.current); silenceTimerRef.current = null; }
+             
+             setIsProcessingOpenAI(true);
+             isProcessingOpenAIRef.current = true;
+             transcriptionBufferRef.current = '';
+             
+             const totalLen = openAISampleCountRef.current;
+             const audioSeconds = totalLen / TARGET_SAMPLE_RATE;
+             const fullBuffer = new Float32Array(totalLen);
+             let offset = 0;
+             for (const chunk of openAIAudioBufferRef.current) {
+                 fullBuffer.set(chunk, offset);
+                 offset += chunk.length;
+             }
+             
+             openAIAudioBufferRef.current = [];
+             openAISampleCountRef.current = 0;
+             hasSpeechRef.current = false;
+             
+             addUsage('openai', { audioSeconds }, {
+                 model: 'whisper-1',
+                 type: 'Transcription (AI)',
+                 detailStr: `${audioSeconds.toFixed(1)}s audio`
+             });
+
+             const wavBlob = encodeWAV(fullBuffer, TARGET_SAMPLE_RATE);
+             
+             try {
+                 let text = await transcribeAudioOpenAI(wavBlob, openAIKey);
+                 text = text.replace(/^Interviewer:\s*/i, '').replace(/^Candidate:\s*/i, '').trim();
+                 
+                 if (text.length > 1 && !containsNonLatin(text)) {
+                      const lower = text.toLowerCase();
+                      const fillerWords = ['thank', 'you', 'thanks', 'okay', 'ok', 'right', 'all', 'bye', 'goodbye', 'now', 'so'];
+                      const words = lower.replace(/[^\w\s]/g, '').split(/\s+/);
+                      const fillerCount = words.filter(w => fillerWords.includes(w)).length;
+                      const ratio = fillerCount / words.length;
+
+                      if (ratio > 0.6 && text.length < 60) { setIsProcessingOpenAI(false); isProcessingOpenAIRef.current = false; setInterimTranscript(''); return; }
+                      if (text.length < 25 && ['thank you', 'thanks', 'okay', 'ok'].some(k => lower.includes(k))) { setIsProcessingOpenAI(false); isProcessingOpenAIRef.current = false; setInterimTranscript(''); return; }
+                      if (lower.includes('www.') || lower.includes('.com') || lower.includes('subs by')) { setIsProcessingOpenAI(false); isProcessingOpenAIRef.current = false; setInterimTranscript(''); return; }
+                      if (isSelfReflection(text, lastCopilotResponseRef.current)) { setIsProcessingOpenAI(false); isProcessingOpenAIRef.current = false; setInterimTranscript(''); return; }
+
+                      if (lastSentTranscriptRef.current === text && Date.now() - lastSentAtRef.current < 2000) {
+                        setIsProcessingOpenAI(false); isProcessingOpenAIRef.current = false; setInterimTranscript(''); return;
+                      }
+                      lastSentTranscriptRef.current = text;
+                      lastSentAtRef.current = Date.now();
+
+                      const interviewerMsg = { id: Math.random().toString(), role: 'interviewer' as const, text, timestamp: Date.now() };
+                      flushSync(() => setChatHistory(prev => [...prev, interviewerMsg]));
+                      setInterimTranscript('');
+                      setIsProcessingOpenAI(false);
+                      isProcessingOpenAIRef.current = false;
+                      generateAnswer(text, provider);
+                 } else {
+                      setIsProcessingOpenAI(false);
+                      isProcessingOpenAIRef.current = false;
+                      setInterimTranscript('');
+                 }
+             } catch (e: any) {
+                 console.error("AI (Whisper) Transcribe Error", e);
+                 setIsProcessingOpenAI(false);
+                 isProcessingOpenAIRef.current = false;
+                 setInterimTranscript('');
+                 setError("AI Transcription Failed: " + (e?.message ?? String(e)));
+                 if (e?.message?.includes("Incorrect API key") || e?.message?.includes("401")) {
                     stopCapturing();
                     setActiveTab('setup');
                  }
@@ -1146,8 +1348,13 @@ const App: React.FC = () => {
         return;
       }
     
-    if (transcriptionMode === 'gemini-live' && !process.env.API_KEY) {
+    if ((transcriptionMode === 'gemini-live' || transcriptionMode === 'ai') && !process.env.API_KEY) {
       setError("Gemini API Key missing. Please add it to .env file.");
+      setActiveTab('setup');
+      return;
+    }
+    if (transcriptionMode === 'ai' && (!openAIKey || openAIKey.length < 5)) {
+      setError("AI mode needs OpenAI key (Whisper). Add it in Settings.");
       setActiveTab('setup');
       return;
     }
@@ -1156,8 +1363,9 @@ const App: React.FC = () => {
       setError(null);
       setWarning(null);
       
-      const ctx = new (window.AudioContext || (window as any).webkitAudioContext)({ latencyHint: 'interactive', sampleRate: 16000 });
-      await ctx.resume(); 
+      // Audio engine: 16kHz (speech models), interactive latency, FFT 256 → 128 bins (~60 checks/sec)
+      const ctx = new (window.AudioContext || (window as any).webkitAudioContext)({ latencyHint: 'interactive', sampleRate: TARGET_SAMPLE_RATE });
+      await ctx.resume();
       audioContextRef.current = ctx;
 
       let micStream: MediaStream | null = null;
@@ -1171,7 +1379,7 @@ const App: React.FC = () => {
               noiseSuppression: true, 
               autoGainControl: true, 
               channelCount: 1, 
-              sampleRate: 16000 
+              sampleRate: TARGET_SAMPLE_RATE 
             } 
           }); 
           micStreamRef.current = micStream; 
@@ -1197,7 +1405,7 @@ const App: React.FC = () => {
                   noiseSuppression: false,
                   autoGainControl: false,
                   channelCount: 2,
-                  sampleRate: 16000
+                  sampleRate: TARGET_SAMPLE_RATE
                 }
               });
               sysStreamRef.current = sysStream;
@@ -1244,7 +1452,7 @@ const App: React.FC = () => {
       if (sysStream) ctx.createMediaStreamSource(sysStream).connect(inputGain);
 
       const analyser = ctx.createAnalyser();
-      analyser.fftSize = 256;
+      analyser.fftSize = 256;  // 128 frequency bins; low-res but fast for ~60 volume checks/sec
       analyser.smoothingTimeConstant = 0.5;
       inputGain.connect(analyser);
 
@@ -1281,7 +1489,7 @@ const App: React.FC = () => {
               const barHeight = Math.max(2, (percent * percent) * height * 1.5); 
               const x = i * (barWidth + 2);
               const y = (height - barHeight) / 2;
-              ctx.fillStyle = value > 20 ? '#4ade80' : '#22c55e40';
+              ctx.fillStyle = value > NOISE_FLOOR_THRESHOLD ? '#4ade80' : '#22c55e40';
               ctx.beginPath();
               ctx.roundRect(x, y, barWidth, barHeight, 2);
               ctx.fill();
@@ -1292,29 +1500,18 @@ const App: React.FC = () => {
         let sum = 0;
         for (let i = 0; i < dataArray.length; i++) sum += dataArray[i];
         
-        // Audio energy-based silence detection for both Whisper and Live modes
-        if (transcriptionMode === 'whisper' || transcriptionMode === 'gemini-live') {
+        // Audio energy-based silence detection for Whisper, AI, and Live modes
+        // Whisper & AI: Energy-based VAD (800ms silence). Waits for natural pause → one coherent transcript per turn.
+        // Live: punctuation + turnComplete only (no energy VAD).
+        const mode = transcriptionModeRef.current;
+        if (mode === 'whisper' || mode === 'ai') {
            const avgEnergy = sum / dataArray.length;
-           if (avgEnergy > 25) { 
-               // Audio detected - cancel any pending timer
+           if (avgEnergy > NOISE_FLOOR_THRESHOLD) {
                if (silenceTimerRef.current) { clearTimeout(silenceTimerRef.current); silenceTimerRef.current = null; }
-               if (avgEnergy > 40) hasSpeechRef.current = true;
+               if (avgEnergy > SPEECH_ACTIVATION_THRESHOLD) hasSpeechRef.current = true;
            } else {
-               // Silence detected - start timer if not already running
-               if (!silenceTimerRef.current) {
-                   if (transcriptionMode === 'whisper') {
-                       // Whisper: Check if we have enough audio samples
-                       if (openAISampleCountRef.current > 0) {
-                           silenceTimerRef.current = setTimeout(() => handleTurnCommitRef.current(), 500);
-                       }
-                   } else if (transcriptionMode === 'gemini-live') {
-                       // Live: Check if we have at least 4 words (prevents cutting off mid-sentence)
-                       const transcriptText = transcriptionBufferRef.current.trim();
-                       const wordCount = transcriptText.split(/\s+/).length;
-                       if (wordCount >= 4) {
-                           silenceTimerRef.current = setTimeout(() => handleTurnCommitRef.current(), 500);
-                       }
-                   }
+               if (!silenceTimerRef.current && hasSpeechRef.current && openAISampleCountRef.current > 0) {
+                   silenceTimerRef.current = setTimeout(() => handleTurnCommitRef.current(), SILENCE_TIMER_MS_OPENAI);
                }
            }
         }
@@ -1322,8 +1519,7 @@ const App: React.FC = () => {
       };
       updateLevel();
 
-      // Web Speech API for visual display (Whisper mode only)
-      // For Live+OpenAI, we use Gemini Live transcription
+      // Web Speech API for visual display (Whisper only). AI mode uses Live for UI.
       if (transcriptionMode === 'whisper') {
          const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
          if (SpeechRecognition) {
@@ -1331,101 +1527,100 @@ const App: React.FC = () => {
             recognition.continuous = true;
             recognition.interimResults = true;
             recognition.lang = 'en-US';
-            recognition.onresult = (event: any) => setInterimTranscript(Array.from(event.results).map((r: any) => r[0].transcript).join(''));
+            recognition.onresult = (event: any) => {
+              const transcript = Array.from(event.results).map((r: any) => r[0].transcript).join('');
+              flushSync(() => setInterimTranscript(transcript));
+            };
             recognition.onend = () => { if (isCapturingRef.current && transcriptionMode === 'whisper') try { recognition.start(); } catch(e) {} };
             recognition.start();
             recognitionRef.current = recognition;
          }
       }
 
-      // Gemini Live transcription (works for both Gemini and OpenAI)
-      // When using OpenAI, we just use Gemini for transcription and ignore its model responses
-      if (transcriptionMode === 'gemini-live') {
-          const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
-          const sessionPromise = ai.live.connect({
-            model: 'gemini-2.0-flash-exp', // Latest Gemini 2.0 Flash with live audio
-            callbacks: {
-              onopen: () => {
-                console.log("✅ Gemini Live Connected - Transcription Active");
-                setIsAIReady(true); // Confirm connection
-                isAIReadyRef.current = true; // Update ref immediately for audio processing
-              },
-              onmessage: async (message: LiveServerMessage) => {
-                // Log all messages for debugging
-                if (message.serverContent?.inputTranscription?.text) {
-                  const transcribedText = message.serverContent.inputTranscription.text;
-                  console.log("📝 Transcription:", transcribedText);
-                  
-                  // Reject non-English transcriptions (strict filter)
-                  if (containsNonLatin(transcribedText)) {
-                    console.warn('🚫 Rejected non-English transcription:', transcribedText);
-                    return; // Discard this transcription
-                  }
-                  
-                  transcriptionBufferRef.current += transcribedText;
-                  setInterimTranscript(transcriptionBufferRef.current);
-                  // Note: Silence detection is handled by audio energy analysis in the visualizer loop
-                  // No need for text-based timing here
-                }
-                
-                // Ignore Gemini's text responses when using OpenAI as AI provider
-                if (message.serverContent?.modelTurn && provider === 'openai') {
-                  console.log("🔇 Ignoring Gemini response (using OpenAI for answers)");
-                  return;
-                  }
-                
-                if (message.serverContent?.turnComplete && transcriptionBufferRef.current.trim().length > 0) handleTurnCommitRef.current();
-              },
-              onerror: (e: any) => {
-                console.error("❌ Gemini Live Error:", e);
-                setError("Live Session Error: " + (e.message || "Connection terminated"));
-              },
-              onclose: () => { 
-                console.warn("⚠️ Gemini Live session closed");
-                sessionRef.current = null;
-                setIsAIReady(false);
-                isAIReadyRef.current = false;
-                
-                if (isCapturingRef.current && transcriptionMode === 'gemini-live') {
-                  setWarning("Transcription session closed. Reconnecting...");
-                  console.log("🔄 Auto-reconnecting Gemini Live...");
-                  
-                  // Attempt to reconnect after a short delay
-                  setTimeout(async () => {
-                    if (isCapturingRef.current && transcriptionMode === 'gemini-live') {
-                      try {
-                        await initializeGeminiLive(provider);
-                        console.log("✅ Gemini Live reconnected successfully");
-                        setWarning(null);
-                      } catch (err) {
-                        console.error("❌ Failed to reconnect:", err);
-                        setError("Failed to reconnect transcription. Please restart the session.");
+      // Gemini Live: (1) Live mode = transcript + optional model. (2) AI mode = Live UI only; Whisper does actual + LLM.
+      if (transcriptionMode === 'gemini-live' || transcriptionMode === 'ai') {
+          const initializeGeminiLive = async () => {
+            const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+            return ai.live.connect({
+              model: 'gemini-2.0-flash-exp',
+              callbacks: {
+                onopen: () => {
+                  console.log("✅ Gemini Live Connected - Transcription Active");
+                  setIsAIReady(true);
+                  isAIReadyRef.current = true;
+                },
+                onmessage: async (message: LiveServerMessage) => {
+                  if (message.serverContent?.inputTranscription?.text) {
+                    const transcribedText = message.serverContent.inputTranscription.text;
+                    if (containsNonLatin(transcribedText)) return;
+                    hasSpeechRef.current = true;
+                    transcriptionBufferRef.current += transcribedText;
+                    if (!isProcessingOpenAIRef.current) {
+                      flushSync(() => setInterimTranscript(transcriptionBufferRef.current));
+                    }
+                    // AI mode: commit via energy-based VAD (800ms silence) only. Live UI only; no punctuation timer.
+                    // Live mode: punctuation-aware timer (?.! → 250ms, "," → 1200ms, else 600ms) + turnComplete.
+                    if (transcriptionMode === 'gemini-live') {
+                      if (silenceTimerRef.current) { clearTimeout(silenceTimerRef.current); silenceTimerRef.current = null; }
+                      const trimmed = transcriptionBufferRef.current.trim();
+                      if (trimmed.length > 1) {
+                        const timeoutMs = getPunctuationTimeoutMs(trimmed);
+                        silenceTimerRef.current = setTimeout(() => handleTurnCommitRef.current(), timeoutMs);
                       }
                     }
-                  }, 2000);
+                  }
+                  if (message.serverContent?.modelTurn && (provider === 'openai' || transcriptionMode === 'ai')) {
+                    if (provider === 'openai') console.log("🔇 Ignoring Gemini response (using OpenAI for answers)");
+                    if (transcriptionMode === 'ai') return;
+                    return;
+                  }
+                  if (message.serverContent?.turnComplete && transcriptionMode === 'gemini-live' && transcriptionBufferRef.current.trim().length > 0) {
+                    handleTurnCommitRef.current();
+                  }
+                },
+                onerror: (e: any) => {
+                  console.error("❌ Gemini Live Error:", e);
+                  setError("Live Session Error: " + (e.message || "Connection terminated"));
+                },
+                onclose: () => {
+                  console.warn("⚠️ Gemini Live session closed");
+                  sessionRef.current = null;
+                  setIsAIReady(false);
+                  isAIReadyRef.current = false;
+                  if (isCapturingRef.current && (transcriptionMode === 'gemini-live' || transcriptionMode === 'ai')) {
+                    setWarning("Transcription session closed. Reconnecting...");
+                    setTimeout(async () => {
+                      if (isCapturingRef.current && (transcriptionMode === 'gemini-live' || transcriptionMode === 'ai')) {
+                        try {
+                          sessionRef.current = await initializeGeminiLive();
+                          setWarning(null);
+                          console.log("✅ Gemini Live reconnected");
+                        } catch (err) {
+                          console.error("❌ Failed to reconnect:", err);
+                          setError("Failed to reconnect. Please restart the session.");
+                        }
+                      }
+                    }, 2000);
+                  }
                 }
+              },
+              config: {
+                responseModalities: (transcriptionMode === 'ai' || provider === 'openai') ? [Modality.TEXT] : [Modality.AUDIO],
+                speechConfig: (transcriptionMode === 'ai' || provider === 'gemini') ? { voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Zephyr' } }, languageCode: 'en-US' } : undefined,
+                inputAudioTranscription: {},
+                systemInstruction: (transcriptionMode === 'ai' || provider === 'openai')
+                  ? "You are a transcription service. ONLY transcribe the audio to English text. Do NOT respond or provide answers. Transcribe everything accurately in English (en-US). Ignore non-English audio."
+                  : "You are an attentive listener in a job interview. You ONLY speak and transcribe English (en-US). If you detect non-English audio, completely ignore it and wait for English input. Never respond to or acknowledge non-English content. Transcribe all audio input as English."
               }
-            },
-            config: {
-              // Use TEXT modality when OpenAI is the AI provider to save bandwidth
-              responseModalities: provider === 'openai' ? [Modality.TEXT] : [Modality.AUDIO],
-              speechConfig: provider === 'gemini' ? { 
-                voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Zephyr' } },
-                languageCode: 'en-US'
-              } : undefined,
-              inputAudioTranscription: {},
-              systemInstruction: provider === 'openai' 
-                ? "You are a transcription service. ONLY transcribe the audio to English text. Do NOT respond or provide answers. Transcribe everything accurately in English (en-US). Ignore non-English audio."
-                : "You are an attentive listener in a job interview. You ONLY speak and transcribe English (en-US). If you detect non-English audio, completely ignore it and wait for English input. Never respond to or acknowledge non-English content. Transcribe all audio input as English."
-            }
-          });
-          sessionPromise.then(sess => { 
+            });
+          };
+          initializeGeminiLive().then(sess => {
             sessionRef.current = sess;
             console.log("✅ Gemini Live session stored in ref");
-          }).catch(err => { 
-            console.error("❌ Gemini Live connection failed:", err); 
-            setError("Connection failed: " + err.message); 
-            stopCapturing(); 
+          }).catch(err => {
+            console.error("❌ Gemini Live connection failed:", err);
+            setError("Connection failed: " + err.message);
+            stopCapturing();
           });
       }
 
@@ -1433,12 +1628,11 @@ const App: React.FC = () => {
         const inputData = e.inputBuffer.getChannelData(0);
         if (isCapturingRef.current) {
            const pcm16 = resampleTo16k(inputData, ctx.sampleRate);
-           if (transcriptionMode === 'gemini-live') {
-              // Send to Gemini Live for transcription (works for both AI providers)
-              // Only send if session is ready to prevent audio loss during connection
+           const mode = transcriptionModeRef.current;
+           if (mode === 'gemini-live' || mode === 'ai') {
               if (sessionRef.current && isAIReadyRef.current) {
                 try { 
-                  sessionRef.current.sendRealtimeInput({ media: { data: encode(new Uint8Array(pcm16.buffer)), mimeType: 'audio/pcm;rate=16000' } }); 
+                  sessionRef.current.sendRealtimeInput({ media: { data: encode(new Uint8Array(pcm16.buffer)), mimeType: `audio/pcm;rate=${TARGET_SAMPLE_RATE}` as const } }); 
                 } catch(err) {
                   console.error("❌ Error sending audio to Gemini:", err);
                 }
@@ -1446,13 +1640,13 @@ const App: React.FC = () => {
                 console.log("⏳ Waiting for Gemini Live connection...");
                 didLogWaitingRef.current = true;
               }
-           } else if (transcriptionMode === 'whisper') {
+           }
+           if (mode === 'whisper' || mode === 'ai') {
               const floatChunk = new Float32Array(pcm16.length);
-              for(let i=0; i<pcm16.length; i++) floatChunk[i] = pcm16[i] / 32768.0;
+              for (let i = 0; i < pcm16.length; i++) floatChunk[i] = pcm16[i] / 32768.0;
               openAIAudioBufferRef.current.push(floatChunk);
               openAISampleCountRef.current += floatChunk.length;
            }
-           // For Live+OpenAI mode, Web Speech API handles transcription (no audio processing needed)
         }
       };
     } catch (err) { setError((err as Error).message); stopCapturing(); }
@@ -1569,7 +1763,7 @@ const App: React.FC = () => {
         </div>
       )}
       <header 
-        className={`flex ${isMiniMode ? 'flex-col gap-2 px-3 py-2 pl-4' : 'items-center justify-between px-6 py-4 pl-20'} border-b border-[#222]`} 
+        className={`flex ${isMiniMode ? 'flex-col gap-2 px-3 py-2' : 'flex-row items-center justify-between gap-6 pl-6 pr-10 py-4'} border-b border-[#222]`} 
         style={{ 
           backgroundColor: `hsla(0, 0%, 5%, ${Math.min(backgroundOpacity / 100 + 0.1, 1)})`,
           WebkitAppRegion: isNanoMode ? 'no-drag' : 'drag'
@@ -1577,24 +1771,15 @@ const App: React.FC = () => {
       >
         {/* Row 1: Logo, Title (draggable), and (mini only) Start + Audio + Expand (no-drag) */}
         <div className="flex items-center justify-between w-full">
-          <div className="flex items-center gap-2 flex-1 min-w-0 ml-[72px]">
+          <div className="flex items-center gap-3 flex-1 min-w-0 ml-[52px]">
             <div className={`${isMiniMode ? 'w-7 h-7' : 'w-10 h-10'} bg-blue-600 rounded-lg flex items-center justify-center shadow-lg shadow-blue-600/20 flex-shrink-0`}>
               <Zap className={`text-white ${isMiniMode ? 'w-4 h-4' : 'w-6 h-6'}`} />
             </div>
-            <div className={`min-w-0 ${isMiniMode ? 'ml-1' : 'ml-4'}`}>
+            <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <h1 className={`${isMiniMode ? 'text-sm' : 'text-lg'} font-bold tracking-tight`}>
                   Interview Copilot
                 </h1>
-                {/* Connection Status Badge */}
-                {isCapturing && isAIReady && !isMiniMode && (
-                  <div className="flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-green-500/20 border border-green-500/50">
-                    <span className="w-1.5 h-1.5 bg-green-500 rounded-full animate-pulse"></span>
-                    <span className="text-[9px] font-bold text-green-400">
-                      {provider === 'gemini' ? '🤖 GEMINI' : '🧠 OPENAI'}
-                    </span>
-                  </div>
-                )}
               </div>
               {!isMiniMode && (
                 <p className={`text-[10px] font-black uppercase tracking-widest ${
@@ -1604,16 +1789,16 @@ const App: React.FC = () => {
                 }`}>
                   {isCapturing 
                     ? (isAIReady 
-                        ? `✓ Listening • ${transcriptionMode === 'gemini-live' ? 'Live' : 'Whisper'}` 
+                        ? '✓ Listening' 
                         : '⏳ Connecting...'
                       ) 
-                    : 'Ready to Start'
+                    : 'Ready'
                   }
                 </p>
               )}
             </div>
           </div>
-          {/* Mini mode: Start + Audio + Expand on top row - no-drag so buttons stay clickable */}
+          {/* Mini mode: Start + Audio + Expand + Nano on top row - no-drag so buttons stay clickable */}
           {isMiniMode && (
             <div className="flex items-center gap-1 flex-shrink-0" style={{WebkitAppRegion: 'no-drag'} as React.CSSProperties}>
               <button 
@@ -1644,13 +1829,23 @@ const App: React.FC = () => {
               >
                 <Maximize2 size={16} />
               </button>
+              {/* Nano-minimize: shrink to 100x100; click window to restore - Mini mode only */}
+              {!isNanoMode && typeof (window as any).require !== 'undefined' && (
+                <button 
+                  onClick={handleNanoMinimize}
+                  className="p-1.5 rounded-lg transition-colors text-slate-600 hover:text-slate-300"
+                  title="Nano (100×100) – click window to restore"
+                >
+                  <Minimize size={16} />
+                </button>
+              )}
             </div>
           )}
         </div>
         
         {/* Row 2: Controls - no-drag on each group so gaps/empty space stay draggable */}
-        <div className={`flex items-center ${isMiniMode ? 'w-full justify-between gap-1' : 'gap-4'}`}>
-          {/* Transcription Mode Toggle - Hot-Swappable */}
+        <div className={`flex items-center justify-center ${isMiniMode ? 'w-full justify-between gap-1' : 'gap-4 flex-shrink-0'}`}>
+          {/* Transcription Mode Toggle - Hot-Swappable: Live | Whisper | AI */}
           <div className={`flex bg-[#1a1a1a] rounded-lg border border-[#2d2d2d] ${isMiniMode ? 'p-0.5' : 'p-1'}`} style={{WebkitAppRegion: 'no-drag'} as React.CSSProperties}>
             <button 
               onClick={() => handleTranscriptionModeSwitch('gemini-live')} 
@@ -1660,7 +1855,7 @@ const App: React.FC = () => {
                   : 'text-slate-500 hover:text-slate-300'
               }`} 
               title={isCapturing 
-                ? "Live mode active - Click to switch to Whisper (hot-swap)"
+                ? "Live mode active - Click to switch (hot-swap)"
                 : "Real-time streaming transcription (word-by-word)"
               }
             >
@@ -1677,13 +1872,30 @@ const App: React.FC = () => {
                   : 'text-slate-500 hover:text-slate-300'
               }`} 
               title={isCapturing
-                ? "Whisper mode active - Click to switch to Live (hot-swap)"
-                : "Batch transcription (more accurate, after sentence completion)"
+                ? "Whisper mode active - Click to switch (hot-swap)"
+                : "Batch transcription via OpenAI Whisper (after sentence)"
               }
             >
               {isMiniMode ? '🎙️' : '🎙️ Whisper'}
               {transcriptionMode === 'whisper' && isCapturing && (
                 <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 bg-orange-500 rounded-full animate-pulse"></span>
+              )}
+            </button>
+            <button 
+              onClick={() => handleTranscriptionModeSwitch('ai')} 
+              className={`${isMiniMode ? 'px-2 py-1 text-[10px]' : 'px-3 py-1.5 text-xs'} rounded-lg font-bold transition-all relative ${
+                transcriptionMode === 'ai' 
+                  ? 'bg-[#2d2d2d] text-white shadow-sm' + (isCapturing ? ' animate-pulse' : '')
+                  : 'text-slate-500 hover:text-slate-300'
+              }`} 
+              title={isCapturing
+                ? "AI mode active - Click to switch (hot-swap)"
+                : "Live transcript in UI; Whisper replaces on commit, then send to model"
+              }
+            >
+              {isMiniMode ? '🤖' : '🤖 AI'}
+              {transcriptionMode === 'ai' && isCapturing && (
+                <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 bg-purple-500 rounded-full animate-pulse"></span>
               )}
             </button>
           </div>
@@ -1731,8 +1943,8 @@ const App: React.FC = () => {
             <StealthMode opacity={backgroundOpacity} onOpacityChange={setBackgroundOpacity} />
           </div>
           
-          {/* Nano-minimize: shrink to 100x100; click window to restore */}
-          {!isNanoMode && typeof (window as any).require !== 'undefined' && (
+          {/* Nano-minimize: shrink to 100x100; click window to restore - Normal mode only (mini: in top row) */}
+          {!isMiniMode && !isNanoMode && typeof (window as any).require !== 'undefined' && (
             <button 
               onClick={handleNanoMinimize}
               className="p-2 rounded-lg transition-colors text-slate-600 hover:text-slate-300"
@@ -2117,13 +2329,29 @@ const App: React.FC = () => {
             <div className="h-full flex flex-col max-w-4xl mx-auto w-full relative">
               <div 
                 ref={scrollRef} 
-                className="flex-1 overflow-y-auto p-6 space-y-10 custom-scrollbar pb-52"
+                className="flex-1 overflow-y-auto p-6 space-y-4 custom-scrollbar pb-52"
                 onScroll={(e) => {
                   const target = e.currentTarget;
                   const isAtBottom = target.scrollHeight - target.scrollTop <= target.clientHeight + 50;
                   userHasScrolledRef.current = !isAtBottom; // If not at bottom, user has scrolled
                 }}
               >
+                {/* Provider & Transcription Mode Status - Shown in chat body */}
+                {isCapturing && isAIReady && (
+                  <div className="flex items-center gap-3 mb-4 animate-in fade-in slide-in-from-top-2 duration-200">
+                    <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-green-500/20 border border-green-500/50">
+                      <span className="w-1.5 h-1.5 bg-green-500 rounded-full animate-pulse"></span>
+                      <span className="text-[10px] font-bold text-green-400">
+                        {provider === 'gemini' ? '🤖 GEMINI' : '🧠 OPENAI'}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-500/20 border border-blue-500/50">
+                      <span className="text-[10px] font-bold text-blue-400">
+                        {transcriptionMode === 'gemini-live' ? '🎤 Live' : transcriptionMode === 'ai' ? '🤖 AI' : '🎙️ Whisper'}
+                      </span>
+                    </div>
+                  </div>
+                )}
                 {chatHistory.length === 0 && !isCapturing && (
                   <div className="h-full flex flex-col items-center justify-center space-y-6 opacity-30 select-none scale-100 group">
                     <div className="w-16 h-16 bg-[#1a1a1a] rounded-[24px] border border-[#2d2d2d] flex items-center justify-center shadow-2xl transition-transform group-hover:scale-110">
@@ -2136,7 +2364,7 @@ const App: React.FC = () => {
                   </div>
                 )}
                 {chatHistory.map((msg) => (
-                  <div key={msg.id} className="flex gap-5 group animate-in fade-in slide-in-from-bottom-2 duration-500">
+                  <div key={msg.id} className="flex gap-5 group animate-in fade-in slide-in-from-bottom-2 duration-150">
                     <div className={`w-10 h-10 rounded-2xl flex-shrink-0 flex items-center justify-center shadow-lg ${msg.role === 'interviewer' ? 'bg-[#1a1a1a] border border-[#2d2d2d]' : 'bg-blue-600/10 border border-blue-500/30'}`}>
                       {msg.role === 'interviewer' ? <User size={20} className="text-slate-400" /> : <Sparkles size={20} className="text-blue-400" />}
                     </div>
@@ -2152,7 +2380,7 @@ const App: React.FC = () => {
                   </div>
                 ))}
                 {isCapturing && interimTranscript && (
-                  <div className="flex gap-5 group">
+                  <div className="flex gap-5 group animate-in fade-in slide-in-from-bottom-2 duration-150">
                     <div className="w-10 h-10 rounded-2xl flex-shrink-0 flex items-center justify-center shadow-lg bg-[#1a1a1a] border border-[#2d2d2d]"><User size={20} className="text-green-500 animate-pulse" /></div>
                     <div className="flex-1 space-y-3">
                        <div className="flex items-center gap-2"><span className="text-[10px] font-black uppercase tracking-[0.2em] text-green-500 animate-pulse">Interviewer (Live)</span></div>
