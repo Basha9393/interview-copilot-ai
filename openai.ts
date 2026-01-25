@@ -175,9 +175,38 @@ export async function transcribeAudioOpenAI(audioBlob: Blob, apiKey: string): Pr
 export async function generateChatCompletionOpenAI(
   messages: any[], 
   systemPrompt: string, 
-  apiKey: string
+  apiKey: string,
+  imageData?: string
 ): Promise<AsyncIterable<any>> {
   const sanitizedKey = cleanApiKey(apiKey);
+
+  // Build user message with image if provided
+  let finalMessages: any[] = [];
+  if (imageData) {
+    const userMessage = messages[0] || { role: 'user', content: '' };
+    const textContent = typeof userMessage.content === 'string' ? userMessage.content : 'Analyze this image and answer the question shown.';
+    
+    finalMessages = [
+      { role: 'system', content: systemPrompt },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: textContent },
+          {
+            type: 'image_url',
+            image_url: {
+              url: imageData // OpenAI accepts data URLs directly
+            }
+          }
+        ]
+      }
+    ];
+  } else {
+    finalMessages = [
+      { role: 'system', content: systemPrompt },
+      ...messages
+    ];
+  }
 
   const response = await fetch('https://api.openai.com/v1/chat/completions', {
     method: 'POST',
@@ -186,13 +215,10 @@ export async function generateChatCompletionOpenAI(
       'Authorization': `Bearer ${sanitizedKey}`
     },
     body: JSON.stringify({
-      model: 'gpt-4o-mini', // Much faster than gpt-4o, still high quality
-      messages: [
-        { role: 'system', content: systemPrompt },
-        ...messages
-      ],
+      model: 'gpt-4o-mini', // gpt-4o-mini supports vision
+      messages: finalMessages,
       stream: true,
-      max_tokens: 400,
+      max_tokens: imageData ? 1000 : 300, // More tokens for image analysis
       temperature: 0.7, // Balanced creativity
       stream_options: { include_usage: true }
     })

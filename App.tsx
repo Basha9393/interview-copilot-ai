@@ -36,7 +36,9 @@ import {
   Minimize2,
   Maximize2,
   Eye,
-  MousePointer
+  MousePointer,
+  Image as ImageIcon,
+  X as XIcon
 } from 'lucide-react';
 import { GoogleGenAI, LiveServerMessage, Modality, GenerateContentResponse } from '@google/genai';
 import { encodeWAV, transcribeAudioOpenAI, generateChatCompletionOpenAI } from './openai';
@@ -52,6 +54,7 @@ interface ChatMessage {
   text: string;
   timestamp: number;
   isGenerating?: boolean;
+  image?: string; // Base64 image data URL
 }
 
 const TARGET_SAMPLE_RATE = 16000;
@@ -220,6 +223,10 @@ const App: React.FC = () => {
   const [isCapturing, setIsCapturing] = useState(false);
   const [activeTab, setActiveTab] = useState<'setup' | 'copilot' | 'history' | 'usage'>('copilot');
   const [manualInput, setManualInput] = useState('');
+  const [selectedImage, setSelectedImage] = useState<string | null>(null);
+  const imageInputRef = useRef<HTMLInputElement>(null);
+  const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
+  const [editedText, setEditedText] = useState<string>('');
   const [isMiniMode, setIsMiniMode] = useState(false);
   const [isNanoMode, setIsNanoMode] = useState(false);
   const [sidebarHovered, setSidebarHovered] = useState(false);
@@ -232,15 +239,45 @@ const App: React.FC = () => {
   const stealthCursorPosRef = useRef({ x: 0, y: 0 });
   useEffect(() => { stealthCursorPosRef.current = stealthCursorPos; }, [stealthCursorPos]);
   
-  // Updated Context State
-  const [context, setContext] = useState<CopilotContext>({ 
-    resume: '', 
-    jobDescription: '',
-    domain: '',
-    role: '',
-    responseLength: 30, // Default 30% (Concise-ish)
-    additionalContext: ''
-  });
+  // Load context from localStorage on mount
+  const loadContextFromStorage = (): CopilotContext => {
+    try {
+      const stored = localStorage.getItem('copilot-context');
+      if (stored) {
+        const parsed = JSON.parse(stored);
+        return {
+          resume: parsed.resume || '',
+          jobDescription: parsed.jobDescription || '',
+          domain: parsed.domain || '',
+          role: parsed.role || '',
+          responseLength: parsed.responseLength ?? 30,
+          additionalContext: parsed.additionalContext || ''
+        };
+      }
+    } catch (e) {
+      console.warn('Failed to load context from localStorage:', e);
+    }
+    return {
+      resume: '', 
+      jobDescription: '',
+      domain: '',
+      role: '',
+      responseLength: 30,
+      additionalContext: ''
+    };
+  };
+
+  // Updated Context State - load from localStorage
+  const [context, setContext] = useState<CopilotContext>(loadContextFromStorage());
+
+  // Save context to localStorage whenever it changes
+  useEffect(() => {
+    try {
+      localStorage.setItem('copilot-context', JSON.stringify(context));
+    } catch (e) {
+      console.warn('Failed to save context to localStorage:', e);
+    }
+  }, [context]);
 
   const [chatHistory, setChatHistory] = useState<ChatMessage[]>([]);
   const [interimTranscript, setInterimTranscript] = useState<string>('');
@@ -834,8 +871,8 @@ const App: React.FC = () => {
     inputGainRef.current = null;
   }, []);
 
-  const generateAnswer = useCallback(async (inputText: string, targetProvider: 'gemini' | 'openai') => {
-    if (!inputText || inputText.trim().length < 2) return;
+  const generateAnswer = useCallback(async (inputText: string, targetProvider: 'gemini' | 'openai', imageData?: string) => {
+    if ((!inputText || inputText.trim().length < 2) && !imageData) return;
     
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
@@ -907,23 +944,28 @@ const App: React.FC = () => {
       
       TASK: Generate a spoken response to the interviewer.
       
+      ${imageData ? 'IMAGE ANALYSIS: The user has provided an image (screenshot/question). Analyze the image carefully and answer any questions shown. This may be a multiple choice question, coding problem, or written question. Provide a clear, accurate answer based on the image content.' : ''}
+      
       CRITICAL INSTRUCTION: You must DYNAMICALLY adapt your formatting style based on the user's question:
       - If they ask for a list (e.g., "What are the pros and cons?"), use Bullet Points.
       - If they ask for code or technical syntax, use Markdown Code Blocks with language specifiers.
       - If they ask for a concept or story, use natural Paragraphs.
       - If they ask a simple fact, keep it Plain Text.
+      - For multiple choice questions, clearly indicate the correct answer and explain why.
+      - For coding problems, provide working code with explanations.
       
       Adhere strictly to the LENGTH GUIDELINE (${context.responseLength}% verbosity).
     `;
     
-    const userPrompt = `INTERVIEWER SAID: "${inputText}"`;
+    const userPrompt = imageData ? (inputText || 'Analyze this image and answer the question shown.') : `INTERVIEWER SAID: "${inputText}"`;
 
     try {
       if (targetProvider === 'openai') {
         const stream = await generateChatCompletionOpenAI(
           [{ role: 'user', content: userPrompt }],
           systemPrompt,
-          openAIKey
+          openAIKey,
+          imageData
         );
 
         let fullText = '';
@@ -989,9 +1031,28 @@ const App: React.FC = () => {
       } else {
         // Gemini Generation
         const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+        
+        // Build contents array for multimodal input (text + optional image)
+        const contents: any[] = [{ text: systemPrompt + "\n" + userPrompt }];
+        
+        if (imageData) {
+          // Extract base64 data and mime type
+          const base64Match = imageData.match(/^data:([^;]+);base64,(.+)$/);
+          if (base64Match) {
+            const mimeType = base64Match[1];
+            const base64Data = base64Match[2];
+            contents.push({
+              inlineData: {
+                mimeType: mimeType,
+                data: base64Data
+              }
+            });
+          }
+        }
+        
         const responseStream = await ai.models.generateContentStream({
           model: 'gemini-2.0-flash-exp', // Latest and fastest Gemini model
-          contents: systemPrompt + "\n" + userPrompt,
+          contents: contents,
         });
 
         let fullText = '';
@@ -1315,18 +1376,48 @@ const App: React.FC = () => {
   const handleTurnCommitRef = useRef(handleTurnCommit);
   useEffect(() => { handleTurnCommitRef.current = handleTurnCommit; }, [handleTurnCommit]);
 
+  const handleImageSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    
+    if (!file.type.startsWith('image/')) {
+      setError('Please select an image file');
+      return;
+    }
+    
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      const result = event.target?.result as string;
+      setSelectedImage(result);
+    };
+    reader.onerror = () => {
+      setError('Failed to read image file');
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleRemoveImage = () => {
+    setSelectedImage(null);
+    if (imageInputRef.current) imageInputRef.current.value = '';
+  };
+
   const handleManualSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (manualInput.trim()) {
-      const text = manualInput.trim();
+    const text = manualInput.trim();
+    if (text || selectedImage) {
+      const questionText = text || (selectedImage ? 'Analyze this image and answer the question shown.' : '');
+      const imageData = selectedImage || undefined;
       setManualInput('');
+      setSelectedImage(null);
+      if (imageInputRef.current) imageInputRef.current.value = '';
       setChatHistory(prev => [...prev, { 
         id: Math.random().toString(), 
         role: 'interviewer', 
-        text: text, 
-        timestamp: Date.now() 
+        text: questionText, 
+        timestamp: Date.now(),
+        image: imageData
       }]);
-      generateAnswer(text, provider);
+      generateAnswer(questionText, provider, imageData);
     }
   };
 
@@ -1334,8 +1425,88 @@ const App: React.FC = () => {
     if (chatHistory.some(m => m.isGenerating)) return;
     const lastInterviewerMsg = [...chatHistory].reverse().find(m => m.role === 'interviewer');
     if (lastInterviewerMsg) {
-      generateAnswer(lastInterviewerMsg.text, provider);
+      generateAnswer(lastInterviewerMsg.text, provider, lastInterviewerMsg.image);
     }
+  }, [chatHistory, generateAnswer, provider]);
+
+  // Edit and regenerate handlers for individual messages
+  const handleEditMessage = useCallback((msgId: string, currentText: string) => {
+    setEditingMessageId(msgId);
+    setEditedText(currentText);
+  }, []);
+
+  const handleCancelEdit = useCallback(() => {
+    setEditingMessageId(null);
+    setEditedText('');
+  }, []);
+
+  const handleSaveEdit = useCallback((msgId: string, originalImage?: string) => {
+    const textToUse = editedText.trim();
+    if (!textToUse && !originalImage) {
+      setEditingMessageId(null);
+      setEditedText('');
+      return;
+    }
+    
+    // Update the interviewer message text in history (immediately visible)
+    setChatHistory(prev => {
+      const updated = prev.map(msg => 
+        msg.id === msgId 
+          ? { ...msg, text: textToUse || msg.text }
+          : msg
+      );
+      
+      // Remove any existing copilot response that follows this interviewer message
+      // This ensures we replace the old answer with a new one
+      const interviewerIndex = updated.findIndex(msg => msg.id === msgId);
+      if (interviewerIndex >= 0) {
+        // Remove any copilot messages immediately after this interviewer message
+        const toRemove: string[] = [];
+        for (let i = interviewerIndex + 1; i < updated.length; i++) {
+          if (updated[i].role === 'copilot') {
+            toRemove.push(updated[i].id);
+          } else {
+            break; // Stop at next interviewer message
+          }
+        }
+        return updated.filter(msg => !toRemove.includes(msg.id));
+      }
+      return updated;
+    });
+    
+    // Regenerate answer with edited text (preserve image)
+    // This will add a new copilot response, completing the Q&A pair
+    generateAnswer(textToUse || (originalImage ? 'Analyze this image and answer the question shown.' : ''), provider, originalImage);
+    
+    // Clear edit state
+    setEditingMessageId(null);
+    setEditedText('');
+  }, [editedText, generateAnswer, provider]);
+
+  const handleRegenerateMessage = useCallback((msgId: string) => {
+    if (chatHistory.some(m => m.isGenerating)) return;
+    const msg = chatHistory.find(m => m.id === msgId);
+    if (!msg || msg.role !== 'interviewer') return;
+    
+    // Remove any existing copilot response that follows this interviewer message
+    setChatHistory(prev => {
+      const interviewerIndex = prev.findIndex(m => m.id === msgId);
+      if (interviewerIndex >= 0) {
+        const toRemove: string[] = [];
+        for (let i = interviewerIndex + 1; i < prev.length; i++) {
+          if (prev[i].role === 'copilot') {
+            toRemove.push(prev[i].id);
+          } else {
+            break; // Stop at next interviewer message
+          }
+        }
+        return prev.filter(m => !toRemove.includes(m.id));
+      }
+      return prev;
+    });
+    
+    // Regenerate with same text and image (will add new copilot response)
+    generateAnswer(msg.text, provider, msg.image);
   }, [chatHistory, generateAnswer, provider]);
 
   const handleStopGeneration = useCallback(() => {
@@ -2522,11 +2693,73 @@ const App: React.FC = () => {
                       {msg.role === 'interviewer' ? <User size={20} className="text-slate-400" /> : <Sparkles size={20} className="text-blue-400" />}
                     </div>
                     <div className="flex-1 space-y-3">
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-2 justify-between">
                         <span className={`text-[10px] font-black uppercase tracking-[0.2em] ${msg.role === 'interviewer' ? 'text-slate-500' : 'text-blue-500'}`}>{msg.role === 'interviewer' ? 'Interviewer' : 'Answer'}</span>
+                        {msg.role === 'interviewer' && editingMessageId !== msg.id && !msg.isGenerating && (
+                          <div className="flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleRegenerateMessage(msg.id);
+                              }}
+                              className="p-1.5 bg-[#2d2d2d] hover:bg-[#3d3d3d] rounded-lg text-slate-400 hover:text-white transition-all"
+                              title="Regenerate answer"
+                            >
+                              <RefreshCw size={12} />
+                            </button>
+                          </div>
+                        )}
                       </div>
                       <div className={`text-[15px] leading-relaxed p-6 rounded-[28px] ${msg.role === 'interviewer' ? 'text-slate-300 bg-transparent border-l-2 border-slate-800' : 'text-white font-medium bg-[#161616] border border-[#222] shadow-[0_20px_50px_rgba(0,0,0,0.3)]'}`}>
-                        {msg.role === 'interviewer' ? msg.text : <ReactMarkdown remarkPlugins={[remarkGfm]} components={{ p: ({children}) => <p className="mb-3 last:mb-0">{children}</p>, ul: ({children}) => <ul className="list-disc ml-4 mb-3 space-y-1 text-slate-200">{children}</ul>, ol: ({children}) => <ol className="list-decimal ml-4 mb-3 space-y-1 text-slate-200">{children}</ol>, li: ({children}) => <li className="pl-1">{children}</li>, strong: ({children}) => <strong className="text-blue-300 font-bold">{children}</strong>, h1: ({children}) => <h1 className="text-xl font-bold mb-3 text-blue-400 border-b border-blue-500/20 pb-2">{children}</h1>, h2: ({children}) => <h2 className="text-lg font-bold mb-2 text-blue-300">{children}</h2>, h3: ({children}) => <h3 className="text-md font-bold mb-2 text-blue-200">{children}</h3>, code: ({node, className, children, ...props}: any) => { const match = /language-(\w+)/.exec(className || ''); const isInline = !match && !String(children).includes('\n'); return isInline ? <code className="bg-[#2a2a2a] px-1.5 py-0.5 rounded text-yellow-300 font-mono text-sm border border-white/10" {...props}>{children}</code> : <div className="relative my-4 group"><div className="absolute top-0 right-0 px-3 py-1 text-[10px] text-slate-500 font-mono uppercase bg-[#1a1a1a] rounded-bl-lg border-b border-l border-[#333]">{match ? match[1] : 'code'}</div><code className={`block bg-[#0a0a0a] p-4 rounded-xl border border-[#333] font-mono text-sm overflow-x-auto text-slate-300 ${className}`} {...props}>{children}</code></div> }, blockquote: ({children}) => <blockquote className="border-l-4 border-blue-500/50 pl-4 italic text-slate-400 my-4 bg-blue-900/10 py-2 pr-2 rounded-r-lg">{children}</blockquote>, a: ({href, children}) => <a href={href} target="_blank" rel="noopener noreferrer" className="text-blue-400 hover:underline">{children}</a> }}>{msg.text}</ReactMarkdown>}
+                        {msg.image && (
+                          <div className="mb-4 rounded-lg overflow-hidden border border-[#333] bg-[#0a0a0a]">
+                            <img 
+                              src={msg.image} 
+                              alt="Question image" 
+                              className="max-w-full h-auto max-h-[400px] mx-auto block"
+                            />
+                          </div>
+                        )}
+                        {msg.role === 'interviewer' ? (
+                          editingMessageId === msg.id ? (
+                            // Edit mode - just textarea, Enter to save, Escape to cancel
+                            <textarea
+                              value={editedText}
+                              onChange={(e) => setEditedText(e.target.value)}
+                              className="w-full bg-[#0a0a0a] border border-blue-500/50 rounded-lg p-3 text-sm text-white focus:ring-1 focus:ring-blue-500/20 outline-none resize-none min-h-[60px] font-sans"
+                              autoFocus
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' && !e.shiftKey) {
+                                  e.preventDefault();
+                                  handleSaveEdit(msg.id, msg.image);
+                                } else if (e.key === 'Escape') {
+                                  e.preventDefault();
+                                  handleCancelEdit();
+                                }
+                              }}
+                              placeholder="Edit your question... (Enter to save, Escape to cancel)"
+                              onBlur={() => {
+                                // Auto-save on blur if text changed
+                                if (editedText.trim() !== msg.text) {
+                                  handleSaveEdit(msg.id, msg.image);
+                                } else {
+                                  handleCancelEdit();
+                                }
+                              }}
+                            />
+                          ) : (
+                            // Display mode - clickable to edit
+                            <div
+                              onClick={() => handleEditMessage(msg.id, msg.text)}
+                              className="cursor-text hover:bg-[#0a0a0a]/30 rounded px-2 py-1 -mx-2 -my-1 transition-colors"
+                              title="Click to edit, then press Enter to regenerate"
+                            >
+                              {msg.text}
+                            </div>
+                          )
+                        ) : (
+                          <ReactMarkdown remarkPlugins={[remarkGfm]} components={{ p: ({children}) => <p className="mb-3 last:mb-0">{children}</p>, ul: ({children}) => <ul className="list-disc ml-4 mb-3 space-y-1 text-slate-200">{children}</ul>, ol: ({children}) => <ol className="list-decimal ml-4 mb-3 space-y-1 text-slate-200">{children}</ol>, li: ({children}) => <li className="pl-1">{children}</li>, strong: ({children}) => <strong className="text-blue-300 font-bold">{children}</strong>, h1: ({children}) => <h1 className="text-xl font-bold mb-3 text-blue-400 border-b border-blue-500/20 pb-2">{children}</h1>, h2: ({children}) => <h2 className="text-lg font-bold mb-2 text-blue-300">{children}</h2>, h3: ({children}) => <h3 className="text-md font-bold mb-2 text-blue-200">{children}</h3>, code: ({node, className, children, ...props}: any) => { const match = /language-(\w+)/.exec(className || ''); const isInline = !match && !String(children).includes('\n'); return isInline ? <code className="bg-[#2a2a2a] px-1.5 py-0.5 rounded text-yellow-300 font-mono text-sm border border-white/10" {...props}>{children}</code> : <div className="relative my-4 group"><div className="absolute top-0 right-0 px-3 py-1 text-[10px] text-slate-500 font-mono uppercase bg-[#1a1a1a] rounded-bl-lg border-b border-l border-[#333]">{match ? match[1] : 'code'}</div><code className={`block bg-[#0a0a0a] p-4 rounded-xl border border-[#333] font-mono text-sm overflow-x-auto text-slate-300 ${className}`} {...props}>{children}</code></div> }, blockquote: ({children}) => <blockquote className="border-l-4 border-blue-500/50 pl-4 italic text-slate-400 my-4 bg-blue-900/10 py-2 pr-2 rounded-r-lg">{children}</blockquote>, a: ({href, children}) => <a href={href} target="_blank" rel="noopener noreferrer" className="text-blue-400 hover:underline">{children}</a> }}>{msg.text}</ReactMarkdown>
+                        )}
                         {(msg.isGenerating && !msg.text) && <div className="flex items-center gap-3 text-blue-400 animate-pulse mt-2"><RefreshCw className="animate-spin" size={16} /><span className="text-xs">Generating...</span></div>}
                       </div>
                     </div>
@@ -2546,22 +2779,56 @@ const App: React.FC = () => {
               {/* Bottom Control Bar */}
               <div className={`absolute bottom-0 left-0 right-0 bg-gradient-to-t from-[#0d0d0d] via-[#0d0d0d] to-transparent z-20 ${isMiniMode ? 'p-3' : 'p-6'}`}>
                  <div className={`bg-[#151515] border border-[#2d2d2d] rounded-2xl shadow-2xl flex flex-col gap-4 animate-in slide-in-from-bottom-10 duration-500 ${isMiniMode ? 'p-3' : 'p-4'}`}>
+                     {/* Image Preview */}
+                     {selectedImage && (
+                       <div className="relative rounded-lg overflow-hidden border border-[#333] bg-[#0a0a0a] p-2">
+                         <img 
+                           src={selectedImage} 
+                           alt="Selected question" 
+                           className="max-w-full h-auto max-h-[200px] mx-auto block rounded"
+                         />
+                         <button
+                           onClick={handleRemoveImage}
+                           className="absolute top-2 right-2 p-1 bg-red-600/80 hover:bg-red-600 rounded-full text-white transition-all"
+                           title="Remove image"
+                         >
+                           <XIcon size={14} />
+                         </button>
+                       </div>
+                     )}
                      {/* Manual Input Area & Regenerate */}
                      <div className="flex gap-2 items-stretch">
                          <form onSubmit={handleManualSubmit} className="flex gap-2 flex-1">
-                             <div className="relative flex-1">
-                                 <div className="absolute inset-y-0 left-3 flex items-center pointer-events-none">
-                                     <Keyboard size={14} className="text-slate-500" />
-                                 </div>
+                             <div className="relative flex-1 flex gap-2">
                                  <input 
-                                     type="text" 
-                                     value={manualInput}
-                                     onChange={(e) => setManualInput(e.target.value)}
-                                     placeholder="Type a question directly (e.g. if audio fails)..."
-                                     className="w-full bg-[#0a0a0a] border border-[#333] rounded-xl pl-9 pr-4 py-3 text-sm text-white placeholder:text-slate-600 focus:border-blue-500/50 focus:ring-1 focus:ring-blue-500/20 outline-none transition-all"
+                                     type="file" 
+                                     ref={imageInputRef}
+                                     accept="image/*"
+                                     onChange={handleImageSelect}
+                                     className="hidden"
                                  />
+                                 <button
+                                     type="button"
+                                     onClick={() => imageInputRef.current?.click()}
+                                     className="px-3 py-3 bg-[#222] hover:bg-[#2a2a2a] border border-[#333] rounded-xl text-slate-300 hover:text-white transition-all flex items-center justify-center"
+                                     title="Upload image/screenshot"
+                                 >
+                                     <ImageIcon size={16} />
+                                 </button>
+                                 <div className="relative flex-1">
+                                     <div className="absolute inset-y-0 left-3 flex items-center pointer-events-none">
+                                         <Keyboard size={14} className="text-slate-500" />
+                                     </div>
+                                     <input 
+                                         type="text" 
+                                         value={manualInput}
+                                         onChange={(e) => setManualInput(e.target.value)}
+                                         placeholder={selectedImage ? "Add optional text question..." : "Type a question or upload image..."}
+                                         className="w-full bg-[#0a0a0a] border border-[#333] rounded-xl pl-9 pr-4 py-3 text-sm text-white placeholder:text-slate-600 focus:border-blue-500/50 focus:ring-1 focus:ring-blue-500/20 outline-none transition-all"
+                                     />
+                                 </div>
                              </div>
-                             <button type="submit" disabled={!manualInput.trim()} className="bg-blue-600 hover:bg-blue-500 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-xl px-4 flex items-center justify-center transition-all shadow-lg active:scale-95">
+                             <button type="submit" disabled={!manualInput.trim() && !selectedImage} className="bg-blue-600 hover:bg-blue-500 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-xl px-4 flex items-center justify-center transition-all shadow-lg active:scale-95">
                                  <Send size={16} />
                              </button>
                          </form>
