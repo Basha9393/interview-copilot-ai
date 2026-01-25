@@ -35,7 +35,8 @@ import {
   Minimize,
   Minimize2,
   Maximize2,
-  Eye
+  Eye,
+  MousePointer
 } from 'lucide-react';
 import { GoogleGenAI, LiveServerMessage, Modality, GenerateContentResponse } from '@google/genai';
 import { encodeWAV, transcribeAudioOpenAI, generateChatCompletionOpenAI } from './openai';
@@ -223,6 +224,13 @@ const App: React.FC = () => {
   const [isNanoMode, setIsNanoMode] = useState(false);
   const [sidebarHovered, setSidebarHovered] = useState(false);
   const [backgroundOpacity, setBackgroundOpacity] = useState(100);
+  const [stealthCursorActive, setStealthCursorActive] = useState(false);
+  const [stealthCursorMouseInside, setStealthCursorMouseInside] = useState(false);
+  const [stealthCursorPos, setStealthCursorPos] = useState({ x: 0, y: 0 });
+  const [screenInvisible, setScreenInvisible] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const stealthCursorPosRef = useRef({ x: 0, y: 0 });
+  useEffect(() => { stealthCursorPosRef.current = stealthCursorPos; }, [stealthCursorPos]);
   
   // Updated Context State
   const [context, setContext] = useState<CopilotContext>({ 
@@ -1659,8 +1667,13 @@ const App: React.FC = () => {
       const ipc = (window as any).require?.('electron')?.ipcRenderer;
       if (!ipc) return;
       const onNano = (_: any, nano: boolean) => setIsNanoMode(nano);
+      const onInvisible = (_: any, enabled: boolean) => setScreenInvisible(enabled);
       ipc.on('nano-mode-changed', onNano);
-      return () => { ipc.removeListener('nano-mode-changed', onNano); };
+      ipc.on('screen-invisible-status', onInvisible);
+      return () => {
+        ipc.removeListener('nano-mode-changed', onNano);
+        ipc.removeListener('screen-invisible-status', onInvisible);
+      };
     } catch { /* not Electron */ }
   }, []);
 
@@ -1706,6 +1719,63 @@ const App: React.FC = () => {
     }
   };
 
+  // Stealth cursor: instant hide when invisibility enabled (they clicked in-app), clear when disabled
+  useEffect(() => {
+    if (stealthCursorActive) setStealthCursorMouseInside(true);
+    else {
+      setStealthCursorMouseInside(false);
+      document.body.style.removeProperty('cursor');
+    }
+  }, [stealthCursorActive]);
+
+  // Re-verify cursor inside on window resize or mini ⇄ normal toggle. Prevents stale "inside" state.
+  const verifyStealthCursorInside = useCallback(() => {
+    if (!stealthCursorActive || !stealthCursorMouseInside || !rootRef.current) return;
+    const { x, y } = stealthCursorPosRef.current;
+    const el = document.elementFromPoint(x, y);
+    if (!el || !rootRef.current.contains(el)) setStealthCursorMouseInside(false);
+  }, [stealthCursorActive, stealthCursorMouseInside]);
+
+  useEffect(() => {
+    window.addEventListener('resize', verifyStealthCursorInside);
+    return () => window.removeEventListener('resize', verifyStealthCursorInside);
+  }, [verifyStealthCursorInside]);
+
+  useEffect(() => {
+    const t = setTimeout(verifyStealthCursorInside, 50);
+    return () => clearTimeout(t);
+  }, [isMiniMode, verifyStealthCursorInside]);
+
+  // Stealth cursor: custom cursor + cursor:none only when mouse INSIDE app (invisibility ON + click-through OFF).
+  // Outside the window: normal system cursor so user can click other apps (Zoom, etc.).
+  const handleStealthMouseEnter = () => {
+    if (stealthCursorActive) setStealthCursorMouseInside(true);
+  };
+  const handleStealthMouseMove = (e: React.MouseEvent) => {
+    if (stealthCursorActive) setStealthCursorPos({ x: e.clientX, y: e.clientY });
+  };
+  const handleStealthMouseLeave = () => {
+    if (stealthCursorActive) {
+      setStealthCursorMouseInside(false);
+      document.body.style.removeProperty('cursor');
+    }
+  };
+  // Reinforce cursor:none on mousedown/pointerdown to prevent OS/browser click flash
+  const handleStealthPointerDown = () => {
+    if (stealthCursorHide) document.body.style.setProperty('cursor', 'none', 'important');
+  };
+
+  // Launch screen share test floating window
+  const handleLaunchScreenShareTest = useCallback(() => {
+    try {
+      const { ipcRenderer } = window.require('electron');
+      ipcRenderer.send('open-screen-share-test-window');
+    } catch (e) {
+      console.error('Failed to launch screen share test window:', e);
+      setError('Failed to launch test window. Make sure you are running in Electron.');
+    }
+  }, []);
+
   // Toggle mini mode
   const toggleMiniMode = () => {
     const newMiniMode = !isMiniMode;
@@ -1725,14 +1795,69 @@ const App: React.FC = () => {
     }
   };
 
+  const stealthCursorHide = stealthCursorActive && stealthCursorMouseInside;
+
+  const clampedCursorX = Math.max(0, Math.min(typeof window !== 'undefined' ? window.innerWidth - 24 : 9999, stealthCursorPos.x));
+  const clampedCursorY = Math.max(0, Math.min(typeof window !== 'undefined' ? window.innerHeight - 24 : 9999, stealthCursorPos.y));
+
   return (
     <div 
-      className={`relative flex flex-col h-screen ${isMiniMode ? 'max-w-[600px]' : 'max-w-full'} text-[#ececec] overflow-hidden font-sans selection:bg-blue-600/30 transition-all duration-300`}
+      ref={rootRef}
+      className={`relative flex flex-col h-screen ${isMiniMode ? 'max-w-[600px]' : 'max-w-full'} text-[#ececec] overflow-hidden font-sans selection:bg-blue-600/30 transition-all duration-300 ${stealthCursorHide ? 'stealth-cursor-active' : ''}`}
       style={{ 
         backgroundColor: `hsla(0, 0%, 5%, ${backgroundOpacity / 100})`,
-        '--main-bg-opacity': `${backgroundOpacity / 100}` 
+        '--main-bg-opacity': `${backgroundOpacity / 100}`,
       } as React.CSSProperties}
+      onMouseEnter={handleStealthMouseEnter}
+      onMouseMove={handleStealthMouseMove}
+      onMouseLeave={handleStealthMouseLeave}
+      onMouseDown={handleStealthPointerDown}
+      onPointerDown={handleStealthPointerDown}
     >
+      {/* Force cursor:none everywhere when invisibility ON + mouse inside; no flash on click/focus/hover */}
+      <style>{`
+        body:has(.stealth-cursor-active) {
+          cursor: none !important;
+        }
+        .stealth-cursor-active,
+        .stealth-cursor-active *,
+        .stealth-cursor-active *::before,
+        .stealth-cursor-active *::after,
+        .stealth-cursor-active *:hover,
+        .stealth-cursor-active *:active,
+        .stealth-cursor-active *:focus,
+        .stealth-cursor-active *:focus-visible {
+          cursor: none !important;
+        }
+        .stealth-cursor-active input,
+        .stealth-cursor-active button,
+        .stealth-cursor-active select,
+        .stealth-cursor-active textarea,
+        .stealth-cursor-active a,
+        .stealth-cursor-active [role="button"],
+        .stealth-cursor-active input:hover,
+        .stealth-cursor-active input:active,
+        .stealth-cursor-active input:focus,
+        .stealth-cursor-active button:hover,
+        .stealth-cursor-active button:active,
+        .stealth-cursor-active button:focus {
+          cursor: none !important;
+        }
+      `}</style>
+      {/* Stealth cursor: custom cursor only when mouse INSIDE app; outside = normal system cursor for clicking other apps */}
+      {stealthCursorHide && (
+        <div
+          className="pointer-events-none fixed z-[99998]"
+          style={{
+            left: clampedCursorX,
+            top: clampedCursorY,
+            transform: 'translate(2px, 2px)',
+          }}
+          aria-hidden
+        >
+          <MousePointer size={20} className="text-white drop-shadow-[0_1px_2px_rgba(0,0,0,0.8)]" strokeWidth={2} />
+        </div>
+      )}
       {isNanoMode && (
         <div
           role="button"
@@ -1766,7 +1891,7 @@ const App: React.FC = () => {
         className={`flex ${isMiniMode ? 'flex-col gap-2 px-3 py-2' : 'flex-row items-center justify-between gap-6 pl-6 pr-10 py-4'} border-b border-[#222]`} 
         style={{ 
           backgroundColor: `hsla(0, 0%, 5%, ${Math.min(backgroundOpacity / 100 + 0.1, 1)})`,
-          WebkitAppRegion: isNanoMode ? 'no-drag' : 'drag'
+          WebkitAppRegion: screenInvisible ? 'no-drag' : (isNanoMode ? 'no-drag' : 'drag')
         } as React.CSSProperties}
       >
         {/* Row 1: Logo, Title (draggable), and (mini only) Start + Audio + Expand (no-drag) */}
@@ -1940,7 +2065,7 @@ const App: React.FC = () => {
           
           {/* Stealth Mode Controls */}
           <div className={`flex items-center bg-[#1a1a1a] rounded-lg border border-[#2d2d2d] ${isMiniMode ? 'px-1.5 py-1 gap-1' : 'px-3 py-1.5 gap-3'}`} style={{WebkitAppRegion: 'no-drag'} as React.CSSProperties}>
-            <StealthMode opacity={backgroundOpacity} onOpacityChange={setBackgroundOpacity} />
+            <StealthMode opacity={backgroundOpacity} onOpacityChange={setBackgroundOpacity} onStealthCursorActiveChange={setStealthCursorActive} />
           </div>
           
           {/* Nano-minimize: shrink to 100x100; click window to restore - Normal mode only (mini: in top row) */}
@@ -2086,6 +2211,54 @@ const App: React.FC = () => {
                   <p className="text-slate-500 text-sm">Customize your interview assistant.</p>
                 </header>
 
+                {/* Top: Context & Role, Resume, Job Description */}
+                <div className="grid gap-8">
+                  <div className="space-y-4">
+                    <label className="text-xs font-black text-orange-400 uppercase tracking-widest flex items-center gap-2"><Target size={14} /> Context & Role</label>
+                    <div className="grid grid-cols-2 gap-4">
+                       <input className="w-full bg-[#151515] border border-[#2d2d2d] rounded-xl px-4 py-2.5 text-sm focus:border-orange-500/50 outline-none transition-all placeholder:text-slate-700" placeholder="Target Role (e.g. Frontend Engineer)" value={context.role} onChange={(e) => setContext(p => ({ ...p, role: e.target.value }))} />
+                       <input className="w-full bg-[#151515] border border-[#2d2d2d] rounded-xl px-4 py-2.5 text-sm focus:border-orange-500/50 outline-none transition-all placeholder:text-slate-700" placeholder="Industry (e.g. Fintech)" value={context.domain} onChange={(e) => setContext(p => ({ ...p, domain: e.target.value }))} />
+                    </div>
+                  </div>
+
+                  <div className="space-y-6">
+                    <div className="space-y-2">
+                        <div className="flex justify-between items-end"><label className="text-xs font-black text-blue-400 uppercase tracking-widest flex items-center gap-2"><FileText size={14} /> Resume</label><FileUploadButton onTextExtracted={(text) => setContext(p => ({ ...p, resume: text }))} onError={setError} /></div>
+                        <textarea className="w-full h-32 bg-[#151515] border border-[#2d2d2d] rounded-2xl p-4 text-sm focus:border-blue-500/50 outline-none transition-all resize-none placeholder:text-slate-700 custom-scrollbar" placeholder="Paste resume..." value={context.resume} onChange={(e) => setContext(p => ({ ...p, resume: e.target.value }))} />
+                    </div>
+                    <div className="space-y-2">
+                         <div className="flex justify-between items-end"><label className="text-xs font-black text-cyan-400 uppercase tracking-widest flex items-center gap-2"><Briefcase size={14} /> Job Description</label><FileUploadButton onTextExtracted={(text) => setContext(p => ({ ...p, jobDescription: text }))} onError={setError} /></div>
+                         <textarea className="w-full h-32 bg-[#151515] border border-[#2d2d2d] rounded-2xl p-4 text-sm focus:border-cyan-500/50 outline-none transition-all resize-none placeholder:text-slate-700 custom-scrollbar" placeholder="Paste JD..." value={context.jobDescription} onChange={(e) => setContext(p => ({ ...p, jobDescription: e.target.value }))} />
+                    </div>
+                  </div>
+                </div>
+
+                {/* Bottom: Other settings */}
+                <div className="space-y-12 mt-12">
+                {/* Screen Share Test */}
+                <div className="p-6 bg-[#1a1a1a] rounded-2xl border border-[#2d2d2d] space-y-4">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-3">
+                      <div className="w-10 h-10 rounded-xl bg-purple-500/20 flex items-center justify-center">
+                        <Monitor size={20} className="text-purple-400" />
+                      </div>
+                      <div>
+                        <label className="text-xs font-black text-purple-400 uppercase tracking-widest">Screen Share Test</label>
+                        <p className="text-[10px] text-slate-500 mt-0.5">
+                          Launches a floating window to preview what Zoom, Teams, Meet, etc. capture. Toggle Invisibility to verify visibility.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      onClick={handleLaunchScreenShareTest}
+                      className="flex items-center gap-2 px-4 py-2 rounded-xl font-bold bg-purple-600 hover:bg-purple-500 text-white transition-all"
+                    >
+                      <Play size={14} fill="currentColor" />
+                      Launch Preview Window
+                    </button>
+                  </div>
+                </div>
+
                 {/* System Audio Source Toggle - Simplified */}
                 <div className="p-6 bg-[#1a1a1a] rounded-2xl border border-[#2d2d2d] space-y-4">
                   <div className="flex items-center justify-between">
@@ -2116,7 +2289,7 @@ const App: React.FC = () => {
                       </button>
                     )}
                   </div>
-                  </div>
+                </div>
 
                 {/* Screen Invisibility Usage Guide */}
                 <div className="p-6 bg-[#1a1a1a] rounded-2xl border border-[#2d2d2d] space-y-4">
@@ -2189,46 +2362,26 @@ const App: React.FC = () => {
                   </div>
                 </div>
 
-                <div className="grid gap-8">
-                  <div className="grid grid-cols-2 gap-4">
-                     <div className="p-6 bg-[#1a1a1a] rounded-2xl border border-[#2d2d2d] space-y-4">
-                        <div className="flex items-center justify-between">
-                            <label className="text-xs font-black text-green-400 uppercase tracking-widest flex items-center gap-2"><Volume2 size={14} /> Mic Gain</label>
-                            <span className="text-xs font-mono text-slate-400">{micSensitivity.toFixed(1)}x</span>
-                        </div>
-                        <input type="range" min="0.5" max="5.0" step="0.1" value={micSensitivity} onChange={(e) => setMicSensitivity(parseFloat(e.target.value))} className="w-full h-2 bg-[#2d2d2d] rounded-lg appearance-none cursor-pointer accent-green-500" />
-                     </div>
-                     <div className="p-6 bg-[#1a1a1a] rounded-2xl border border-[#2d2d2d] space-y-4">
-                         <div className="flex items-center justify-between">
-                            <label className="text-xs font-black text-orange-400 uppercase tracking-widest flex items-center gap-2"><BarChart3 size={14} /> Response Length</label>
-                            <span className="text-xs font-mono text-slate-400">{context.responseLength}%</span>
-                         </div>
-                         <input type="range" min="10" max="100" step="10" value={context.responseLength} onChange={(e) => setContext(p => ({ ...p, responseLength: parseInt(e.target.value) }))} className="w-full h-2 bg-[#2d2d2d] rounded-lg appearance-none cursor-pointer accent-orange-500" />
-                         <div className="flex justify-between text-[10px] text-slate-500 font-bold uppercase">
-                             <span>Concise</span>
-                             <span>Detailed</span>
-                         </div>
-                     </div>
-                  </div>
-
-                  <div className="space-y-4">
-                    <label className="text-xs font-black text-orange-400 uppercase tracking-widest flex items-center gap-2"><Target size={14} /> Context & Role</label>
-                    <div className="grid grid-cols-2 gap-4">
-                       <input className="w-full bg-[#151515] border border-[#2d2d2d] rounded-xl px-4 py-2.5 text-sm focus:border-orange-500/50 outline-none transition-all placeholder:text-slate-700" placeholder="Target Role (e.g. Frontend Engineer)" value={context.role} onChange={(e) => setContext(p => ({ ...p, role: e.target.value }))} />
-                       <input className="w-full bg-[#151515] border border-[#2d2d2d] rounded-xl px-4 py-2.5 text-sm focus:border-orange-500/50 outline-none transition-all placeholder:text-slate-700" placeholder="Industry (e.g. Fintech)" value={context.domain} onChange={(e) => setContext(p => ({ ...p, domain: e.target.value }))} />
-                    </div>
-                  </div>
-
-                  <div className="space-y-6">
-                    <div className="space-y-2">
-                        <div className="flex justify-between items-end"><label className="text-xs font-black text-blue-400 uppercase tracking-widest flex items-center gap-2"><FileText size={14} /> Resume</label><FileUploadButton onTextExtracted={(text) => setContext(p => ({ ...p, resume: text }))} onError={setError} /></div>
-                        <textarea className="w-full h-32 bg-[#151515] border border-[#2d2d2d] rounded-2xl p-4 text-sm focus:border-blue-500/50 outline-none transition-all resize-none placeholder:text-slate-700 custom-scrollbar" placeholder="Paste resume..." value={context.resume} onChange={(e) => setContext(p => ({ ...p, resume: e.target.value }))} />
-                    </div>
-                    <div className="space-y-2">
-                         <div className="flex justify-between items-end"><label className="text-xs font-black text-cyan-400 uppercase tracking-widest flex items-center gap-2"><Briefcase size={14} /> Job Description</label><FileUploadButton onTextExtracted={(text) => setContext(p => ({ ...p, jobDescription: text }))} onError={setError} /></div>
-                         <textarea className="w-full h-32 bg-[#151515] border border-[#2d2d2d] rounded-2xl p-4 text-sm focus:border-cyan-500/50 outline-none transition-all resize-none placeholder:text-slate-700 custom-scrollbar" placeholder="Paste JD..." value={context.jobDescription} onChange={(e) => setContext(p => ({ ...p, jobDescription: e.target.value }))} />
-                    </div>
-                  </div>
+                <div className="grid grid-cols-2 gap-4">
+                   <div className="p-6 bg-[#1a1a1a] rounded-2xl border border-[#2d2d2d] space-y-4">
+                      <div className="flex items-center justify-between">
+                          <label className="text-xs font-black text-green-400 uppercase tracking-widest flex items-center gap-2"><Volume2 size={14} /> Mic Gain</label>
+                          <span className="text-xs font-mono text-slate-400">{micSensitivity.toFixed(1)}x</span>
+                      </div>
+                      <input type="range" min="0.5" max="5.0" step="0.1" value={micSensitivity} onChange={(e) => setMicSensitivity(parseFloat(e.target.value))} className="w-full h-2 bg-[#2d2d2d] rounded-lg appearance-none cursor-pointer accent-green-500" />
+                   </div>
+                   <div className="p-6 bg-[#1a1a1a] rounded-2xl border border-[#2d2d2d] space-y-4">
+                       <div className="flex items-center justify-between">
+                          <label className="text-xs font-black text-orange-400 uppercase tracking-widest flex items-center gap-2"><BarChart3 size={14} /> Response Length</label>
+                          <span className="text-xs font-mono text-slate-400">{context.responseLength}%</span>
+                       </div>
+                       <input type="range" min="10" max="100" step="10" value={context.responseLength} onChange={(e) => setContext(p => ({ ...p, responseLength: parseInt(e.target.value) }))} className="w-full h-2 bg-[#2d2d2d] rounded-lg appearance-none cursor-pointer accent-orange-500" />
+                       <div className="flex justify-between text-[10px] text-slate-500 font-bold uppercase">
+                           <span>Concise</span>
+                           <span>Detailed</span>
+                       </div>
+                   </div>
+                </div>
                 </div>
               </div>
             </div>

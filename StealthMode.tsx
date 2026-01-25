@@ -7,7 +7,15 @@ declare global {
   }
 }
 
-export function StealthMode({ opacity, onOpacityChange }: { opacity: number, onOpacityChange: (value: number) => void }) {
+export function StealthMode({
+  opacity,
+  onOpacityChange,
+  onStealthCursorActiveChange,
+}: {
+  opacity: number;
+  onOpacityChange: (value: number) => void;
+  onStealthCursorActiveChange?: (active: boolean) => void;
+}) {
   const [isElectron, setIsElectron] = useState(false);
   const [alwaysOnTop, setAlwaysOnTop] = useState(false);
   const [clickThrough, setClickThrough] = useState(false);
@@ -56,6 +64,12 @@ export function StealthMode({ opacity, onOpacityChange }: { opacity: number, onO
       }
     }
   }, []);
+
+  // Stealth cursor: active only when invisibility ON and click-through OFF (disabled in click-through)
+  const stealthCursorActive = screenInvisible && !clickThrough;
+  useEffect(() => {
+    onStealthCursorActiveChange?.(stealthCursorActive);
+  }, [stealthCursorActive, onStealthCursorActiveChange]);
 
 
   if (!isElectron) {

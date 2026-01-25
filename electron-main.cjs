@@ -1,4 +1,4 @@
-const { app, BrowserWindow, systemPreferences, ipcMain, globalShortcut } = require('electron');
+const { app, BrowserWindow, systemPreferences, ipcMain, globalShortcut, desktopCapturer } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const isDev = !app.isPackaged;
@@ -18,6 +18,7 @@ function setDockPref({ dockHidden }) {
 }
 
 let mainWindow;
+let testWindow = null; // Screen share test floating window
 let clickThroughEnabled = false;
 let clickThroughBeforeNano = false;
 let nanoBounds = null; // { x, y, width, height } before nano
@@ -90,6 +91,26 @@ function createWindow() {
     // Allow all permissions
       return true;
   });
+
+  // getDisplayMedia (e.g. Test tab screen-share) — Electron requires a handler; use desktopCapturer
+  mainWindow.webContents.session.setDisplayMediaRequestHandler(
+    (request, callback) => {
+      desktopCapturer.getSources({ types: ['screen', 'window'] })
+        .then((sources) => {
+          const src = sources[0];
+          if (src) {
+            callback({ video: src });
+          } else {
+            callback({});
+          }
+        })
+        .catch((err) => {
+          console.error('Desktop capturer error:', err);
+          callback({});
+        });
+    },
+    process.platform === 'darwin' ? { useSystemPicker: true } : undefined
+  );
 
   // Prevent the app from navigating away
   mainWindow.webContents.on('will-navigate', (event, url) => {
@@ -299,6 +320,104 @@ ipcMain.on('set-screen-invisible', (event, enabled) => {
     
     // Send confirmation back to renderer
     mainWindow.webContents.send('screen-invisible-status', enabled);
+  }
+});
+
+// Screen Share Test floating window
+ipcMain.on('open-screen-share-test-window', () => {
+  if (testWindow && !testWindow.isDestroyed()) {
+    testWindow.focus();
+    return;
+  }
+
+  const testHtmlPath = path.join(__dirname, 'screen-share-test.html');
+  
+  testWindow = new BrowserWindow({
+    width: 640,
+    height: 480,
+    minWidth: 480,
+    minHeight: 360,
+    transparent: false,
+    hasShadow: true,
+    frame: false, // Frameless for custom drag
+    alwaysOnTop: true, // Keep on top for testing
+    resizable: true,
+    webPreferences: {
+      nodeIntegration: true,
+      contextIsolation: false,
+      webSecurity: false,
+    },
+  });
+
+  // Permanently hide from screen capture: preview must never appear in shared content (no recursion)
+  testWindow.setContentProtection(true);
+  console.log('🔒 Screen Share Preview: permanently excluded from screen capture');
+
+  // Set display media request handler for screen capture (like main window)
+  // This allows the test window to properly capture desktop/screen content
+  // With useSystemPicker: true on macOS, the system will show a dialog
+  // where the user can select "Entire Screen" to see desktop, icons, dock
+  testWindow.webContents.session.setDisplayMediaRequestHandler(
+    (request, callback) => {
+      desktopCapturer.getSources({ types: ['screen', 'window'] })
+        .then((sources) => {
+          // With useSystemPicker, the system dialog handles selection
+          // But we still need to provide a source - prefer screen sources
+          const screenSource = sources.find(s => 
+            s.id.startsWith('screen:') || 
+            s.name.toLowerCase().includes('screen') ||
+            s.name.toLowerCase().includes('entire')
+          ) || sources[0];
+          
+          if (screenSource) {
+            console.log('Test window: Using source:', screenSource.name);
+            callback({ video: screenSource });
+          } else if (sources.length > 0) {
+            // Fallback to first available source
+            callback({ video: sources[0] });
+          } else {
+            console.warn('Test window: No sources available');
+            callback({});
+          }
+        })
+        .catch((err) => {
+          console.error('Desktop capturer error in test window:', err);
+          callback({});
+        });
+    },
+    // On macOS, use system picker so user can choose "Entire Screen"
+    process.platform === 'darwin' ? { useSystemPicker: true } : undefined
+  );
+
+  // Make the entire window draggable
+  testWindow.webContents.executeJavaScript(`
+    document.body.style.webkitAppRegion = 'drag';
+    document.querySelectorAll('button, input, video').forEach(el => {
+      el.style.webkitAppRegion = 'no-drag';
+    });
+  `).catch(() => {});
+
+  // Load the HTML file
+  if (isDev) {
+    // In dev, load from file system
+    testWindow.loadFile(testHtmlPath);
+  } else {
+    // In production, load from app path
+    const prodPath = path.join(app.getAppPath(), 'screen-share-test.html');
+    testWindow.loadFile(prodPath);
+  }
+
+  testWindow.on('closed', () => {
+    testWindow = null;
+  });
+
+  console.log('🪟 Screen Share Test window opened');
+});
+
+ipcMain.on('close-screen-share-test-window', () => {
+  if (testWindow && !testWindow.isDestroyed()) {
+    testWindow.close();
+    testWindow = null;
   }
 });
 
