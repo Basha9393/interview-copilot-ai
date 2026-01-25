@@ -1,0 +1,442 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      width: 100vw;
+      height: 100vh;
+      overflow: hidden;
+      background: #0a0a0a;
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    }
+    #window-picker {
+      position: fixed;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 40px;
+      z-index: 10;
+    }
+    #window-picker h2 {
+      color: white;
+      margin-bottom: 20px;
+      font-size: 24px;
+    }
+    #sources-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+      gap: 20px;
+      max-width: 1200px;
+      width: 100%;
+      max-height: 70vh;
+      overflow-y: auto;
+    }
+    .source-card {
+      background: #1a1a1a;
+      border: 2px solid #333;
+      border-radius: 8px;
+      padding: 12px;
+      cursor: pointer;
+      transition: all 0.2s;
+      text-align: center;
+    }
+    .source-card:hover {
+      border-color: #3b82f6;
+      background: #222;
+    }
+    .source-card.selected {
+      border-color: #3b82f6;
+      background: #1e3a5f;
+    }
+    .source-thumbnail {
+      width: 100%;
+      height: 120px;
+      object-fit: contain;
+      background: #000;
+      border-radius: 4px;
+      margin-bottom: 8px;
+    }
+    .source-name {
+      color: #ccc;
+      font-size: 12px;
+      word-break: break-word;
+    }
+    #screenshot-container {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      display: none;
+      align-items: center;
+      justify-content: center;
+    }
+    #screenshot {
+      max-width: 100%;
+      max-height: 100%;
+      object-fit: contain;
+    }
+    #overlay {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      background: rgba(0, 0, 0, 0.3);
+      z-index: 2;
+      pointer-events: none;
+    }
+    #selection {
+      position: absolute;
+      border: 2px solid #3b82f6;
+      background: rgba(59, 130, 246, 0.1);
+      pointer-events: none;
+      z-index: 3;
+      box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.3);
+      display: none;
+    }
+    #instructions {
+      position: fixed;
+      top: 20px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: rgba(0, 0, 0, 0.8);
+      color: white;
+      padding: 12px 24px;
+      border-radius: 8px;
+      font-size: 14px;
+      z-index: 4;
+      pointer-events: none;
+      display: none;
+    }
+    #instructions kbd {
+      background: rgba(255, 255, 255, 0.2);
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-family: monospace;
+    }
+    #loading {
+      color: white;
+      font-size: 16px;
+      margin-bottom: 20px;
+    }
+    #error {
+      position: fixed;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      background: rgba(220, 38, 38, 0.9);
+      color: white;
+      padding: 24px 40px;
+      border-radius: 12px;
+      font-size: 16px;
+      z-index: 10;
+      max-width: 600px;
+      text-align: center;
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <div id="window-picker">
+    <h2>Select a Window to Capture</h2>
+    <div id="loading">Loading windows...</div>
+    <div id="sources-grid"></div>
+  </div>
+  
+  <div id="screenshot-container">
+    <img id="screenshot" alt="Screenshot" />
+    <div id="overlay"></div>
+    <div id="selection" style="display: none;"></div>
+  </div>
+  
+  <div id="instructions" style="display: none;">
+    Click and drag to select a region • Press <kbd>ESC</kbd> to cancel
+  </div>
+  
+  <div id="error" style="display: none;">
+    <h3>❌ Screen Capture Failed</h3>
+    <p id="error-message"></p>
+    <button id="open-settings-btn" style="
+      margin-top: 20px;
+      padding: 10px 20px;
+      background: white;
+      color: #dc2626;
+      border: none;
+      border-radius: 6px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.2s;
+    ">Open System Settings</button>
+    <p style="font-size: 12px; margin-top: 16px; opacity: 0.9;">
+      Press <kbd>ESC</kbd> to close
+    </p>
+  </div>
+  
+  <script>
+    const { ipcRenderer } = require('electron');
+    
+    let selectedSourceId = null;
+    let screenshotDataURL = null;
+    let screenshotInfo = null;
+    let isSelecting = false;
+    let startX = 0;
+    let startY = 0;
+    
+    const windowPicker = document.getElementById('window-picker');
+    const sourcesGrid = document.getElementById('sources-grid');
+    const loading = document.getElementById('loading');
+    const screenshotContainer = document.getElementById('screenshot-container');
+    const screenshot = document.getElementById('screenshot');
+    const selection = document.getElementById('selection');
+    const instructions = document.getElementById('instructions');
+    const errorDiv = document.getElementById('error');
+    const errorMessage = document.getElementById('error-message');
+    const openSettingsBtn = document.getElementById('open-settings-btn');
+    
+    // Handle open settings button click
+    if (openSettingsBtn) {
+      openSettingsBtn.addEventListener('click', async () => {
+        try {
+          const result = await ipcRenderer.invoke('open-screen-recording-settings');
+          if (result.success) {
+            console.log('Opened System Settings');
+          } else {
+            console.error('Failed to open System Settings:', result.error);
+          }
+        } catch (err) {
+          console.error('Error opening System Settings:', err);
+        }
+      });
+    }
+    
+    // Request windows from main process using invoke
+    async function loadWindows() {
+      loading.textContent = 'Loading windows...';
+      try {
+        const sources = await ipcRenderer.invoke('get-window-sources');
+        displayWindows(sources);
+      } catch (err) {
+        console.error('Failed to load windows:', err);
+        showError(err.message || 'Failed to load windows');
+        loading.style.display = 'none';
+      }
+    }
+    
+    function displayWindows(sources) {
+      loading.style.display = 'none';
+      sourcesGrid.innerHTML = '';
+      
+      if (sources.length === 0) {
+        loading.textContent = 'No windows available. Please open a window to capture.';
+        loading.style.display = 'block';
+        return;
+      }
+      
+      // Store source data map for later use (to get nativeId)
+      window.sourceDataMap = {};
+      sources.forEach(source => {
+        window.sourceDataMap[source.id] = source;
+        
+        const card = document.createElement('div');
+        card.className = 'source-card';
+        
+        // Show placeholder if no thumbnail
+        const thumbnailSrc = source.thumbnail || 'data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMzAwIiBoZWlnaHQ9IjIwMCIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48cmVjdCB3aWR0aD0iMTAwJSIgaGVpZ2h0PSIxMDAlIiBmaWxsPSIjMzMzIi8+PHRleHQgeD0iNTAlIiB5PSI1MCUiIGZvbnQtc2l6ZT0iMTQiIGZpbGw9IiM4ODgiIHRleHQtYW5jaG9yPSJtaWRkbGUiIGR5PSIuM2VtIj5ObyBwcmV2aWV3PC90ZXh0Pjwvc3ZnPg==';
+        
+        card.innerHTML = `
+          <img class="source-thumbnail" src="${thumbnailSrc}" alt="${source.name}">
+          <div class="source-name">${source.name}</div>
+        `;
+        card.onclick = () => selectWindow(source.id, source.name, card);
+        sourcesGrid.appendChild(card);
+      });
+    }
+    
+    async function selectWindow(sourceId, sourceName, cardElement) {
+      selectedSourceId = sourceId;
+      
+      // Update UI
+      document.querySelectorAll('.source-card').forEach(c => c.classList.remove('selected'));
+      cardElement.classList.add('selected');
+      
+      // Request window capture from main process
+      loading.style.display = 'block';
+      loading.textContent = 'Capturing window...';
+      
+      try {
+        // Get the nativeId from the source data if available (for node-screenshots)
+        const sourceData = window.sourceDataMap?.[sourceId];
+        const nativeId = sourceData?.nativeId || null;
+        const isScreen = sourceData?.isScreen || false;
+        
+        const result = await ipcRenderer.invoke('capture-window', sourceId, nativeId, isScreen);
+        screenshotDataURL = result.dataURL;
+        screenshotInfo = {
+          width: result.width,
+          height: result.height
+        };
+        
+        // Show screenshot
+        screenshot.src = screenshotDataURL;
+        screenshot.onload = () => {
+          const imgWidth = screenshot.naturalWidth;
+          const imgHeight = screenshot.naturalHeight;
+          const scale = Math.min(
+            window.innerWidth / imgWidth,
+            window.innerHeight / imgHeight
+          );
+          
+          screenshot.style.width = (imgWidth * scale) + 'px';
+          screenshot.style.height = (imgHeight * scale) + 'px';
+        };
+        
+        windowPicker.style.display = 'none';
+        screenshotContainer.style.display = 'flex';
+        instructions.style.display = 'block';
+        loading.style.display = 'none';
+      } catch (err) {
+        console.error('Failed to capture window:', err);
+        showError(err.message || 'Failed to capture window');
+        loading.style.display = 'none';
+      }
+    }
+    
+    function showError(msg) {
+      if (loading) loading.style.display = 'none';
+      if (errorDiv && errorMessage) {
+        errorMessage.innerHTML = msg.replace(/\n/g, '<br>');
+        errorDiv.style.display = 'block';
+      }
+    }
+    
+    function updateSelection(x, y, width, height) {
+      selection.style.left = x + 'px';
+      selection.style.top = y + 'px';
+      selection.style.width = width + 'px';
+      selection.style.height = height + 'px';
+      selection.style.display = 'block';
+    }
+    
+    function getScreenshotBounds() {
+      if (!screenshot || screenshot.style.display === 'none') {
+        return { x: 0, y: 0, width: window.innerWidth, height: window.innerHeight };
+      }
+      const rect = screenshot.getBoundingClientRect();
+      return {
+        x: rect.left,
+        y: rect.top,
+        width: rect.width,
+        height: rect.height
+      };
+    }
+    
+    function screenToScreenshotCoords(screenX, screenY) {
+      const bounds = getScreenshotBounds();
+      const imgWidth = screenshot.naturalWidth;
+      const imgHeight = screenshot.naturalHeight;
+      
+      const relativeX = screenX - bounds.x;
+      const relativeY = screenY - bounds.y;
+      
+      const scaleX = imgWidth / bounds.width;
+      const scaleY = imgHeight / bounds.height;
+      
+      return {
+        x: Math.round(relativeX * scaleX),
+        y: Math.round(relativeY * scaleY)
+      };
+    }
+    
+    function captureRegion(x, y, width, height) {
+      if (!screenshotDataURL) return;
+      
+      if (width < 10 || height < 10) {
+        ipcRenderer.send('screen-capture-cancelled');
+        window.close();
+        return;
+      }
+      
+      const bounds = getScreenshotBounds();
+      const startCoords = screenToScreenshotCoords(x, y);
+      const endCoords = screenToScreenshotCoords(x + width, y + height);
+      
+      const cropX = Math.min(startCoords.x, endCoords.x);
+      const cropY = Math.min(startCoords.y, endCoords.y);
+      const cropWidth = Math.abs(endCoords.x - startCoords.x);
+      const cropHeight = Math.abs(endCoords.y - startCoords.y);
+      
+      ipcRenderer.send('screen-capture-region', {
+        x: cropX,
+        y: cropY,
+        width: cropWidth,
+        height: cropHeight,
+        screenshotDataURL: screenshotDataURL
+      });
+    }
+    
+    // Mouse events for cropping
+    document.addEventListener('mousedown', (e) => {
+      if (windowPicker.style.display !== 'none') return;
+      if (!screenshotDataURL) return;
+      if (e.button !== 0) return;
+      
+      const bounds = getScreenshotBounds();
+      if (e.clientX < bounds.x || e.clientX > bounds.x + bounds.width ||
+          e.clientY < bounds.y || e.clientY > bounds.y + bounds.height) {
+        return;
+      }
+      
+      isSelecting = true;
+      startX = e.clientX;
+      startY = e.clientY;
+      updateSelection(startX, startY, 0, 0);
+    });
+    
+    document.addEventListener('mousemove', (e) => {
+      if (!isSelecting || !screenshotDataURL) return;
+      const currentX = e.clientX;
+      const currentY = e.clientY;
+      const width = Math.abs(currentX - startX);
+      const height = Math.abs(currentY - startY);
+      const x = Math.min(startX, currentX);
+      const y = Math.min(startY, currentY);
+      updateSelection(x, y, width, height);
+    });
+    
+    document.addEventListener('mouseup', (e) => {
+      if (!isSelecting || !screenshotDataURL) return;
+      isSelecting = false;
+      
+      const currentX = e.clientX;
+      const currentY = e.clientY;
+      const width = Math.abs(currentX - startX);
+      const height = Math.abs(currentY - startY);
+      const x = Math.min(startX, currentX);
+      const y = Math.min(startY, currentY);
+      
+      captureRegion(x, y, width, height);
+    });
+    
+    // ESC to cancel
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        ipcRenderer.send('screen-capture-cancelled');
+        window.close();
+      }
+    });
+    
+    // Prevent context menu
+    document.addEventListener('contextmenu', (e) => e.preventDefault());
+    
+    // Load windows on startup
+    loadWindows();
+  </script>
+</body>
+</html>

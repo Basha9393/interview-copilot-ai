@@ -77,7 +77,12 @@ export function StealthMode({
   }
 
   const handleOpacityChange = (value: number) => {
+    console.log('🎨 Opacity slider changed to:', value);
     onOpacityChange(value);
+    
+    // Note: We only change CSS background opacity, not window opacity
+    // This keeps text and buttons fully opaque for better readability
+    // Window opacity remains at 1.0 (fully opaque)
   };
 
   const handleAlwaysOnTop = () => {
@@ -135,17 +140,29 @@ export function StealthMode({
   return (
     <>
       {/* Opacity Slider - Direct Inline */}
-      <div className="flex items-center gap-2 px-3 py-1.5 bg-[#1a1a1a] border border-[#2d2d2d] rounded-lg">
+      <div className="flex items-center gap-2 px-3 py-1.5 bg-[#1a1a1a] border border-[#2d2d2d] rounded-lg" style={{ pointerEvents: 'auto' }}>
         <Eye size={16} className={opacity < 100 ? 'text-purple-400' : 'text-slate-500'} />
         <input
           type="range"
           min="10"
           max="100"
+          step="1"
           value={opacity}
-          onChange={(e) => handleOpacityChange(Number(e.target.value))}
+          onChange={(e) => {
+            const newValue = Number(e.target.value);
+            console.log('🎨 Slider onChange fired, value:', newValue);
+            handleOpacityChange(newValue);
+          }}
+          onInput={(e) => {
+            const newValue = Number((e.target as HTMLInputElement).value);
+            console.log('🎨 Slider onInput fired, value:', newValue);
+            handleOpacityChange(newValue);
+          }}
           className="w-24 h-1.5 bg-slate-700 rounded-lg appearance-none cursor-pointer opacity-slider"
           style={{
-            background: `linear-gradient(to right, #a855f7 0%, #a855f7 ${opacity}%, #374151 ${opacity}%, #374151 100%)`
+            background: `linear-gradient(to right, #a855f7 0%, #a855f7 ${opacity}%, #374151 ${opacity}%, #374151 100%)`,
+            pointerEvents: 'auto',
+            zIndex: 10
           }}
           title={`Window Opacity: ${opacity}%`}
         />

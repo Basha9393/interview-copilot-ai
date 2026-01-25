@@ -19,6 +19,7 @@
     "firebase": "^12.8.0",
     "lucide-react": "^0.562.0",
     "mammoth": "1.6.0",
+    "node-screenshots": "^0.2.1",
     "openai": "^4.28.0",
     "pdfjs-dist": "3.11.174",
     "react": "^19.2.3",
@@ -42,7 +43,8 @@
     "files": [
       "dist/**/*",
       "electron-main.cjs",
-      "electron-entitlements.plist"
+      "electron-entitlements.plist",
+      "screen-capture.html"
     ],
     "mac": {
       "category": "public.app-category.productivity",

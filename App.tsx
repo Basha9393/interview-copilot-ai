@@ -38,7 +38,8 @@ import {
   Eye,
   MousePointer,
   Image as ImageIcon,
-  X as XIcon
+  X as XIcon,
+  Camera
 } from 'lucide-react';
 import { GoogleGenAI, LiveServerMessage, Modality, GenerateContentResponse } from '@google/genai';
 import { encodeWAV, transcribeAudioOpenAI, generateChatCompletionOpenAI } from './openai';
@@ -1663,6 +1664,42 @@ const App: React.FC = () => {
     if (imageInputRef.current) imageInputRef.current.value = '';
   };
 
+  const handleScreenCapture = () => {
+    try {
+      const { ipcRenderer } = (window as any).require('electron');
+      ipcRenderer.send('start-screen-capture');
+    } catch (err) {
+      console.error('Failed to start screen capture:', err);
+      setError('Screen capture is only available in Electron app');
+    }
+  };
+
+  // Listen for screen capture results
+  useEffect(() => {
+    try {
+      const { ipcRenderer } = (window as any).require('electron');
+      
+      const handleCaptureResult = (_event: any, dataURL: string) => {
+        setSelectedImage(dataURL);
+        setError(null);
+      };
+      
+      const handleCaptureError = (_event: any, error: string) => {
+        setError(`Screen capture failed: ${error}`);
+      };
+      
+      ipcRenderer.on('screen-capture-result', handleCaptureResult);
+      ipcRenderer.on('screen-capture-error', handleCaptureError);
+      
+      return () => {
+        ipcRenderer.removeListener('screen-capture-result', handleCaptureResult);
+        ipcRenderer.removeListener('screen-capture-error', handleCaptureError);
+      };
+    } catch (err) {
+      // Not in Electron environment, ignore
+    }
+  }, []);
+
   const handleManualSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const text = manualInput.trim();
@@ -3160,6 +3197,14 @@ const App: React.FC = () => {
                                      title="Upload image/screenshot"
                                  >
                                      <ImageIcon size={16} />
+                                 </button>
+                                 <button
+                                     type="button"
+                                     onClick={handleScreenCapture}
+                                     className="px-3 py-3 bg-[#222] hover:bg-[#2a2a2a] border border-[#333] rounded-xl text-slate-300 hover:text-white transition-all flex items-center justify-center"
+                                     title="Capture screen region (snippet tool)"
+                                 >
+                                     <Camera size={16} />
                                  </button>
                                  <div className="relative flex-1">
                                      <div className="absolute inset-y-0 left-3 flex items-center pointer-events-none">

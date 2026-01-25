@@ -1,7 +1,16 @@
-const { app, BrowserWindow, systemPreferences, ipcMain, globalShortcut, desktopCapturer } = require('electron');
+const { app, BrowserWindow, systemPreferences, ipcMain, globalShortcut, desktopCapturer, screen, nativeImage, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const isDev = !app.isPackaged;
+
+// Try to load node-screenshots as alternative screenshot method
+let nodeScreenshots = null;
+try {
+  nodeScreenshots = require('node-screenshots');
+  console.log('✅ node-screenshots loaded successfully');
+} catch (err) {
+  console.log('ℹ️ node-screenshots not available, will use desktopCapturer:', err.message);
+}
 
 const DOCK_PREF_PATH = path.join(app.getPath('userData'), 'dock-pref.json');
 
@@ -19,6 +28,7 @@ function setDockPref({ dockHidden }) {
 
 let mainWindow;
 let testWindow = null; // Screen share test floating window
+let screenCaptureWindow = null; // Screen capture overlay window
 let clickThroughEnabled = false;
 let clickThroughBeforeNano = false;
 let nanoBounds = null; // { x, y, width, height } before nano
@@ -477,8 +487,627 @@ ipcMain.on('close-screen-share-test-window', () => {
   }
 });
 
+// Screen Capture with Region Selection
+ipcMain.on('start-screen-capture', () => {
+  if (screenCaptureWindow && !screenCaptureWindow.isDestroyed()) {
+    screenCaptureWindow.focus();
+    return;
+  }
+
+  console.log('📸 Starting screen capture...');
+
+  // Get all displays
+  const { screen } = require('electron');
+  const displays = screen.getAllDisplays();
+  
+  // Find the primary display or use the first one
+  const primaryDisplay = screen.getPrimaryDisplay();
+  const bounds = primaryDisplay.bounds;
+  
+  console.log('📸 Primary display bounds:', bounds);
+
+  // Create window for window picker and screenshot cropping
+  screenCaptureWindow = new BrowserWindow({
+    width: 1000,
+    height: 700,
+    frame: true,
+    backgroundColor: '#0a0a0a',
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    resizable: true,
+    show: false, // Don't show until ready
+    webPreferences: {
+      nodeIntegration: true,
+      contextIsolation: false,
+      webSecurity: false,
+      allowRunningInsecureContent: true,
+    },
+  });
+
+  // Load the screen capture HTML file
+  let captureHtmlPath;
+  if (isDev) {
+    // In dev, use process.cwd() or __dirname, but resolve to absolute path
+    captureHtmlPath = path.resolve(__dirname, 'screen-capture.html');
+    // Fallback: try process.cwd() if __dirname doesn't work
+    if (!fs.existsSync(captureHtmlPath)) {
+      captureHtmlPath = path.resolve(process.cwd(), 'screen-capture.html');
+    }
+  } else {
+    // In production, load from app path
+    captureHtmlPath = path.join(app.getAppPath(), 'screen-capture.html');
+  }
+  
+  console.log('📸 Loading screen capture HTML from:', captureHtmlPath);
+  console.log('📸 __dirname:', __dirname);
+  console.log('📸 process.cwd():', process.cwd());
+  console.log('📸 File exists:', fs.existsSync(captureHtmlPath));
+  
+  // Check if file exists
+  if (!fs.existsSync(captureHtmlPath)) {
+    console.error('❌ Screen capture HTML file not found at:', captureHtmlPath);
+    // Try alternative paths
+    const altPaths = [
+      path.resolve(process.cwd(), 'screen-capture.html'),
+      path.join(__dirname, 'screen-capture.html'),
+      path.resolve('./screen-capture.html')
+    ];
+    
+    for (const altPath of altPaths) {
+      if (fs.existsSync(altPath)) {
+        console.log('✅ Found file at alternative path:', altPath);
+        captureHtmlPath = altPath;
+        break;
+      }
+    }
+    
+    if (!fs.existsSync(captureHtmlPath)) {
+      console.error('❌ Screen capture HTML file not found in any location');
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('screen-capture-error', 'Screen capture HTML file not found');
+      }
+      if (screenCaptureWindow && !screenCaptureWindow.isDestroyed()) {
+        screenCaptureWindow.close();
+      }
+      return;
+    }
+  }
+  
+  // Use absolute path for loadFile
+  const absolutePath = path.resolve(captureHtmlPath);
+  console.log('📸 Loading with absolute path:', absolutePath);
+  
+  // Read the HTML file and load it as data URL (more reliable)
+  try {
+    const htmlContent = fs.readFileSync(absolutePath, 'utf8');
+    const dataUrl = `data:text/html;charset=utf-8,${encodeURIComponent(htmlContent)}`;
+    console.log('📸 Loading HTML as data URL');
+    
+    screenCaptureWindow.loadURL(dataUrl).catch(err => {
+      console.error('❌ Failed to load screen capture HTML as data URL:', err);
+      // Fallback to loadFile
+      console.log('📸 Trying loadFile as fallback');
+      screenCaptureWindow.loadFile(absolutePath).catch(fileErr => {
+        console.error('❌ Failed to load screen capture HTML:', fileErr);
+        console.error('❌ Error details:', fileErr.message, fileErr.code);
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('screen-capture-error', 'Failed to load capture window: ' + fileErr.message);
+        }
+        if (screenCaptureWindow && !screenCaptureWindow.isDestroyed()) {
+          screenCaptureWindow.close();
+        }
+      });
+    });
+  } catch (readErr) {
+    console.error('❌ Failed to read HTML file:', readErr);
+    // Fallback to direct file loading
+    screenCaptureWindow.loadFile(absolutePath).catch(fileErr => {
+      console.error('❌ Failed to load screen capture HTML:', fileErr);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('screen-capture-error', 'Failed to load capture window');
+      }
+      if (screenCaptureWindow && !screenCaptureWindow.isDestroyed()) {
+        screenCaptureWindow.close();
+      }
+    });
+  }
+
+  // Show window when ready
+  screenCaptureWindow.once('ready-to-show', () => {
+    screenCaptureWindow.center();
+    screenCaptureWindow.show();
+    screenCaptureWindow.focus();
+    console.log('📸 Screen capture window ready');
+  });
+
+  // Fallback: Show window after a delay if ready-to-show doesn't fire
+  setTimeout(() => {
+    if (screenCaptureWindow && !screenCaptureWindow.isDestroyed() && !screenCaptureWindow.isVisible()) {
+      console.log('📸 Screen capture window fallback: showing window');
+      screenCaptureWindow.center();
+      screenCaptureWindow.show();
+      screenCaptureWindow.focus();
+    }
+  }, 500);
+
+  // Handle load errors
+  screenCaptureWindow.webContents.on('did-fail-load', (event, errorCode, errorDescription) => {
+    console.error('Screen capture window failed to load:', errorCode, errorDescription);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('screen-capture-error', `Failed to load: ${errorDescription}`);
+    }
+    if (screenCaptureWindow && !screenCaptureWindow.isDestroyed()) {
+      screenCaptureWindow.close();
+    }
+  });
+
+  screenCaptureWindow.on('closed', () => {
+    screenCaptureWindow = null;
+  });
+
+  // Set up display media handler for the capture window (like main window)
+  screenCaptureWindow.webContents.session.setDisplayMediaRequestHandler(
+    (request, callback) => {
+      desktopCapturer.getSources({ types: ['window', 'screen'] })
+        .then((sources) => {
+          const src = sources[0];
+          if (src) {
+            callback({ video: src });
+          } else {
+            callback({});
+          }
+        })
+        .catch((err) => {
+          console.error('Display media handler error:', err);
+          callback({});
+        });
+    },
+    process.platform === 'darwin' ? { useSystemPicker: true } : undefined
+  );
+
+  // Handle window source requests using ipcMain.handle
+  // Try both methods and combine results for maximum window detection
+  // Remove existing handler first to avoid duplicate registration
+  ipcMain.removeHandler('get-window-sources');
+  ipcMain.handle('get-window-sources', async () => {
+    const allSources = new Map(); // Use Map to deduplicate by name
+    let hasScreen = false;
+    
+    // Try desktopCapturer first (usually finds more windows)
+    try {
+      console.log('📸 Getting window sources via desktopCapturer...');
+      
+      // Include both screen and window types
+      const sources = await desktopCapturer.getSources({
+        types: ['screen', 'window'],
+        thumbnailSize: { width: 300, height: 200 }
+      });
+      
+      console.log(`📸 desktopCapturer returned ${sources.length} total sources`);
+      console.log(`📋 All desktopCapturer sources:`, sources.map(s => ({ id: s.id, name: s.name })));
+      
+      // Add screen sources
+      const screenSources = sources.filter(s => s.id.startsWith('screen:'));
+      if (screenSources.length > 0) {
+        hasScreen = true;
+      }
+      
+      // Add ALL window sources
+      const windowSources = sources.filter(s => !s.id.startsWith('screen:'));
+      windowSources.forEach(source => {
+        // Skip only the capture window itself
+        if (source.name && source.name.includes('Screen Capture')) {
+          console.log(`⏭️ Skipping capture window: ${source.name}`);
+          return;
+        }
+        
+        // Use name as key to avoid duplicates
+        const key = source.name || source.id;
+        if (!allSources.has(key)) {
+          allSources.set(key, {
+            id: source.id,
+            name: source.name || `Window ${source.id}`,
+            thumbnail: source.thumbnail ? source.thumbnail.toDataURL() : null,
+            nativeId: null
+          });
+        }
+      });
+      
+      console.log(`✅ desktopCapturer found ${windowSources.length} windows`);
+    } catch (err) {
+      console.error('❌ desktopCapturer failed:', err.message);
+      console.error('❌ Full error:', err);
+    }
+    
+    // Also try node-screenshots to get any windows it can find
+    if (nodeScreenshots && process.platform === 'darwin') {
+      try {
+        console.log('📸 Also trying node-screenshots to find additional windows...');
+        const { Window } = nodeScreenshots;
+        const windows = Window.all();
+        
+        console.log(`📸 node-screenshots found ${windows.length} total windows`);
+        
+        windows.forEach(win => {
+          // Skip only the capture window itself
+          if (win.title && win.title.includes('Screen Capture')) {
+            return;
+          }
+          
+          const windowName = win.title || `Window ${win.id}`;
+          const key = windowName;
+          
+          // Only add if we don't already have it from desktopCapturer
+          if (!allSources.has(key)) {
+            console.log(`➕ Adding window from node-screenshots: ${windowName}`);
+            
+            // Try to get thumbnail (synchronously to avoid async issues)
+            let thumbnailDataURL = null;
+            try {
+              const image = win.captureImageSync();
+              // Use toPngSync() instead of await toPng() since we're in a forEach
+              const pngBuffer = image.toPngSync();
+              thumbnailDataURL = 'data:image/png;base64,' + pngBuffer.toString('base64');
+            } catch (thumbErr) {
+              // Continue without thumbnail
+            }
+            
+            allSources.set(key, {
+              id: `window-${win.id}`,
+              name: windowName,
+              thumbnail: thumbnailDataURL,
+              nativeId: win.id
+            });
+          }
+        });
+      } catch (err) {
+        console.warn('⚠️ node-screenshots also failed:', err.message);
+      }
+    }
+    
+    // Build final sources array
+    const sourcesData = [];
+    
+    // Add screen option first
+    if (hasScreen || allSources.size > 0) {
+      const primaryDisplay = screen.getPrimaryDisplay();
+      const displayBounds = primaryDisplay.bounds;
+      sourcesData.push({
+        id: 'screen-entire',
+        name: '🖥️ Entire Screen',
+        thumbnail: null,
+        nativeId: null,
+        isScreen: true,
+        x: displayBounds.x,
+        y: displayBounds.y,
+        width: displayBounds.width,
+        height: displayBounds.height
+      });
+    }
+    
+    // Add all windows
+    allSources.forEach((source) => {
+      sourcesData.push(source);
+    });
+    
+    console.log(`✅ Returning ${sourcesData.length} total sources (1 screen + ${allSources.size} windows)`);
+    
+    if (sourcesData.length === 0) {
+      throw new Error('No windows found. Please ensure at least one window is open.');
+    }
+    
+    return sourcesData;
+    
+    // Fallback to node-screenshots if desktopCapturer fails
+    if (nodeScreenshots && process.platform === 'darwin') {
+      try {
+        console.log('📸 Getting window sources via node-screenshots...');
+        const { Window } = nodeScreenshots;
+        const windows = Window.all();
+        
+        if (windows.length === 0) {
+          throw new Error('No windows found. Please ensure at least one window is open.');
+        }
+        
+        const sourcesData = [];
+      
+        // Add "Entire Screen" option first
+        const primaryDisplay = screen.getPrimaryDisplay();
+        const displayBounds = primaryDisplay.bounds;
+        sourcesData.push({
+          id: 'screen-entire',
+          name: '🖥️ Entire Screen',
+          thumbnail: null,
+          nativeId: null,
+          isScreen: true,
+          x: displayBounds.x,
+          y: displayBounds.y,
+          width: displayBounds.width,
+          height: displayBounds.height
+        });
+        
+        console.log(`📸 node-screenshots found ${windows.length} total windows`);
+        
+        for (const win of windows) {
+          try {
+            // Skip only the capture window itself
+            if (win.title && win.title.includes('Screen Capture')) {
+              console.log(`⏭️ Skipping capture window: ${win.title}`);
+              continue;
+            }
+            
+            // Log all windows for debugging
+            console.log(`📋 Window: id=${win.id}, title="${win.title || '(no title)'}", size=${win.width}x${win.height}`);
+            
+            // Try to capture a small thumbnail for preview
+            let thumbnailDataURL = null;
+            try {
+              const image = win.captureImageSync();
+              const pngBuffer = await image.toPng();
+              thumbnailDataURL = 'data:image/png;base64,' + pngBuffer.toString('base64');
+            } catch (thumbErr) {
+              console.warn(`⚠️ Could not capture thumbnail for window ${win.id}:`, thumbErr.message);
+              // Continue without thumbnail
+            }
+            
+            // Add window even if it has no title or thumbnail
+            const windowName = win.title || `Window ${win.id}`;
+            sourcesData.push({
+              id: `window-${win.id}`,
+              name: windowName,
+              thumbnail: thumbnailDataURL,
+              nativeId: win.id, // Store native ID for capture
+              x: win.x,
+              y: win.y,
+              width: win.width,
+              height: win.height
+            });
+          } catch (err) {
+            console.error(`❌ Error processing window ${win.id}:`, err.message);
+            // Still try to add it if we have basic info
+            if (win.id) {
+              sourcesData.push({
+                id: `window-${win.id}`,
+                name: win.title || `Window ${win.id}`,
+                thumbnail: null,
+                nativeId: win.id,
+                x: win.x || 0,
+                y: win.y || 0,
+                width: win.width || 100,
+                height: win.height || 100
+              });
+            }
+          }
+        }
+        
+        console.log(`📸 Found ${sourcesData.length} sources via node-screenshots (1 screen + ${sourcesData.length - 1} windows)`);
+        return sourcesData;
+      } catch (err) {
+        console.warn('⚠️ node-screenshots also failed:', err.message);
+        // Fall through to error
+      }
+    }
+    
+    // If both methods failed, throw error
+    console.error('❌ Both desktopCapturer and node-screenshots failed');
+    const errorMsg = 'Failed to get window sources from both methods.';
+    
+    // Provide helpful error message with instructions
+    const helpMessage = 'Screen recording permission is required.\n\n' +
+      '1. Open System Settings > Privacy & Security > Screen Recording\n' +
+      '2. Find "Interview Copilot AI" (or "Electron" if running in dev mode)\n' +
+      '3. Toggle the permission OFF and then ON again\n' +
+      '4. Completely quit and restart this app\n\n' +
+      'Click "Open Settings" below to go directly to Screen Recording settings.';
+    
+    throw new Error(helpMessage);
+  });
+  
+  // Handle request to open System Settings
+  ipcMain.handle('open-screen-recording-settings', async () => {
+    if (process.platform === 'darwin') {
+      try {
+        // Open System Settings to Screen Recording section
+        await shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture');
+        return { success: true };
+      } catch (err) {
+        console.error('Failed to open System Settings:', err);
+        return { success: false, error: err.message };
+      }
+    }
+    return { success: false, error: 'Not on macOS' };
+  });
+  
+  // Handle window capture
+  // Remove existing handler first to avoid duplicate registration
+  ipcMain.removeHandler('capture-window');
+  ipcMain.handle('capture-window', async (event, sourceId, nativeId = null, isScreen = false) => {
+    // Handle entire screen capture
+    if (isScreen || sourceId === 'screen-entire') {
+      try {
+        console.log('📸 Capturing entire screen...');
+        
+        // Use desktopCapturer to get screen source
+        const sources = await desktopCapturer.getSources({
+          types: ['screen'],
+          thumbnailSize: { width: 1920, height: 1080 }
+        });
+        
+        if (sources.length === 0) {
+          throw new Error('No screen source found');
+        }
+        
+        const screenSource = sources[0];
+        const thumbnail = screenSource.thumbnail;
+        if (!thumbnail || thumbnail.isEmpty()) {
+          throw new Error('Failed to capture screen');
+        }
+        
+        const screenshotSize = thumbnail.getSize();
+        const screenshotDataURL = thumbnail.toDataURL();
+        
+        console.log('📸 Screen captured, size:', screenshotSize);
+        
+        return {
+          dataURL: screenshotDataURL,
+          width: screenshotSize.width,
+          height: screenshotSize.height
+        };
+      } catch (err) {
+        console.error('❌ Failed to capture screen:', err);
+        throw new Error('Failed to capture screen: ' + err.message);
+      }
+    }
+    
+    // Try node-screenshots first if we have a native ID
+    if (nodeScreenshots && nativeId && process.platform === 'darwin') {
+      try {
+        console.log('📸 Capturing window via node-screenshots, nativeId:', nativeId);
+        const { Window } = nodeScreenshots;
+        const windows = Window.all();
+        const win = windows.find(w => w.id === nativeId);
+        
+        if (!win) {
+          throw new Error('Selected window not found');
+        }
+        
+        // Capture full resolution
+        const image = await win.captureImage();
+        const pngBuffer = await image.toPng();
+        const screenshotDataURL = 'data:image/png;base64,' + pngBuffer.toString('base64');
+        
+        console.log('📸 Window captured via node-screenshots, size:', { width: win.width, height: win.height });
+        
+        return {
+          dataURL: screenshotDataURL,
+          width: win.width,
+          height: win.height
+        };
+      } catch (err) {
+        console.warn('⚠️ node-screenshots capture failed, falling back to desktopCapturer:', err.message);
+        // Fall through to desktopCapturer
+      }
+    }
+    
+    // Fallback to desktopCapturer
+    try {
+      console.log('📸 Capturing window via desktopCapturer:', sourceId);
+      
+      // Get sources with high resolution (include screen type too)
+      const sources = await desktopCapturer.getSources({
+        types: ['screen', 'window'],
+        thumbnailSize: { width: 1920, height: 1080 }
+      });
+      
+      const source = sources.find(s => s.id === sourceId);
+      if (!source) {
+        throw new Error('Selected window not found');
+      }
+      
+      const thumbnail = source.thumbnail;
+      if (!thumbnail || thumbnail.isEmpty()) {
+        throw new Error('Failed to capture window');
+      }
+      
+      const screenshotSize = thumbnail.getSize();
+      const screenshotDataURL = thumbnail.toDataURL();
+      
+      console.log('📸 Window captured via desktopCapturer, size:', screenshotSize);
+      
+      return {
+        dataURL: screenshotDataURL,
+        width: screenshotSize.width,
+        height: screenshotSize.height
+      };
+    } catch (err) {
+      console.error('❌ Failed to capture window:', err);
+      throw err;
+    }
+  });
+
+  // Handle crop region selection
+  screenCaptureWindow.webContents.on('ipc-message', async (event, channel, ...args) => {
+    if (channel === 'screen-capture-region') {
+      const { x, y, width, height, screenshotDataURL } = args[0];
+      
+      try {
+        console.log('📸 Cropping region:', { x, y, width, height });
+        
+        if (!screenshotDataURL) {
+          throw new Error('Screenshot data not available');
+        }
+        
+        // Convert data URL to native image
+        const fullImage = nativeImage.createFromDataURL(screenshotDataURL);
+        
+        if (fullImage.isEmpty()) {
+          throw new Error('Invalid screenshot data');
+        }
+        
+        // Get actual image size
+        const imageSize = fullImage.getSize();
+        
+        // Coordinates are already in screenshot pixel coordinates
+        const finalX = Math.max(0, Math.min(Math.round(x), imageSize.width - 1));
+        const finalY = Math.max(0, Math.min(Math.round(y), imageSize.height - 1));
+        const finalWidth = Math.max(1, Math.min(Math.round(width), imageSize.width - finalX));
+        const finalHeight = Math.max(1, Math.min(Math.round(height), imageSize.height - finalY));
+        
+        console.log('📸 Final crop coordinates:', { finalX, finalY, finalWidth, finalHeight });
+        console.log('📸 Image size:', imageSize);
+        
+        // Crop the image
+        const cropped = fullImage.crop({
+          x: finalX,
+          y: finalY,
+          width: finalWidth,
+          height: finalHeight
+        });
+        
+        // Convert to data URL
+        const dataURL = cropped.toDataURL();
+        
+        // Send back to renderer
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('screen-capture-result', dataURL);
+        }
+        
+        console.log('📸 Cropped image sent to main window');
+      } catch (err) {
+        console.error('❌ Screen capture error:', err);
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('screen-capture-error', err.message || 'Failed to capture screen');
+        }
+      }
+      
+      // Close capture window
+      if (screenCaptureWindow && !screenCaptureWindow.isDestroyed()) {
+        screenCaptureWindow.close();
+      }
+    } else if (channel === 'screen-capture-cancelled') {
+      if (screenCaptureWindow && !screenCaptureWindow.isDestroyed()) {
+        screenCaptureWindow.close();
+      }
+    }
+  });
+
+  console.log('📸 Screen capture window opened');
+});
+
 // App lifecycle
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
+  // Pre-trigger screen recording permission on macOS (helps with permission recognition)
+  if (process.platform === 'darwin') {
+    try {
+      // This will trigger the permission dialog if needed, or just verify access
+      await desktopCapturer.getSources({ types: ['window'], thumbnailSize: { width: 1, height: 1 } });
+      console.log('✅ Screen recording permission check passed');
+    } catch (err) {
+      console.log('ℹ️ Screen recording permission may need to be granted:', err.message);
+      // Don't fail app startup - permission will be requested when user tries to capture
+    }
+  }
+
   createWindow();
 
   // Always show dock icon on launch (default state - never persist)
